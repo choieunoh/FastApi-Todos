@@ -739,3 +739,94 @@ Phase 1 의 `03-artifact-probe`·`05-pg-probe` 원본으로 A·B 요청을 각�
 - 토큰 감소율과 바이트 감소율은 다르다. 바이트 비교를 토큰 절감으로 읽지 않는다.
 - 측정 방식이 다른 실행 시간(`api_round_trip_ms`·`main_ms`·`cli_ms_user`)은 직접 비교하지 않는다.
 - benchmark 결과 JSON 에는 `is_mock` 필드가 없다(provider·usage_source·external_send 로 Mock 이 아님을 확인했다). 기록상 한계로 남기고 이번 단계에서 코드·결과 파일은 고치지 않았다.
+
+## 12. Phase 5 — Jenkins 기반 테스트 실패 분석 자동화 (`ci/Jenkinsfile.agentic-devops`, `ai/pipeline.py`, 2026-12-11 구현·로컬 오프라인 검증)
+> **실제 Jenkins 에서는 아직 실행하지 않았다.** Jenkinsfile 은 로컬 정적 검토만 했다(§12.7). Docker 이미지 빌드·컨테이너 실행·실제 API 호출도 하지 않았다.
+
+### 12.1 개인 Jenkins 파이프라인 구성
+새 작업(예: `agentic-devops-triage`, "Pipeline script from SCM", Script Path `ci/Jenkinsfile.agentic-devops`)으로 만든다. 팀 작업(`ci/Jenkinsfile.team3004`)·팀 서버·PostgreSQL·배포와 무관하다.
+
+| 단계 | 하는 일 | 실패 시 |
+|---|---|---|
+| Checkout·Verify | 브랜치 `feature/agentic-devops` HEAD = origin, 추적 파일 변경 없음, 필수 파일, 프롬프트 SHA(`triage.txt` 전체 해시), `DOCKER_HOST` 없음. anthropic 모드면 작업 설정 4개 확인(§12.4) | FAILURE |
+| Prepare Dirs | `agentic/<빌드번호>/{run,meta,out}` 생성(700). 이미 있거나 symlink 면 실패 — 이전 결과 재사용 금지 | FAILURE |
+| Build Runner Image | 팀과 같은 `ci/test-runner.Dockerfile`, **빌드별 태그** `fastapi-todos-ci:agentic-<빌드번호>` + 빌드 라벨(공유 태그 동시 빌드 충돌 방지) | FAILURE |
+| Test | `--network none`, DB 환경변수 unset(호스트·컨테이너 양쪽), 모든 pytest 실행에 `--junitxml`·`--output` 명시, `TEST_SERVER_LOG_DIR`. 콘솔 원문은 `run/pytest-console.log` 에만, Jenkins 콘솔에는 마지막 요약 줄만. 종료 코드는 `meta/test_exit_code` | 기록 없음·형식 오류·추적 파일 변경 → FAILURE |
+| Analyze | `python -m ai.pipeline analyze` — 증빙 `:ro`, 출력은 `/ai-out`, 네트워크 없음, 읽기 전용 루트·권한 제거 | 종료 6(AI 단계 오류) → 이 단계만 UNSTABLE, 그 밖의 비정상 → FAILURE |
+| AI Approval | (anthropic, 승인 대기일 때만) 지정 승인자 `input`, 15분 | 거부·시간 초과 → 전송 안 함 |
+| AI Send | 승인 시에만 Credentials 주입 후 1회 전송 | 미전송·AI 오류 → 이 단계만 UNSTABLE |
+| Verdict | `python -m ai.pipeline verdict` → 최종 판정 | 테스트 실패·실행 오류 → FAILURE |
+| post | 마스킹 결과 보관, 빌드 설명(`[MOCK — 실제 분석 아님]`, `[사람 검토 필요]`), 이 빌드 라벨이 붙은 정확한 이름의 컨테이너·이미지 태그와 `agentic/<빌드번호>` 만 삭제 | — |
+
+옵션: `disableConcurrentBuilds`, `disableRestartFromStage`(승인·전송 단계만 재실행하는 경로 차단), `buildDiscarder(20, 아티팩트 5)`, `timeout 60분`.
+
+### 12.2 실행 파라미터
+| 파라미터 | 기본값 | 값 |
+|---|---|---|
+| `TEST_SCOPE` | `db-free` | `db-free`: `fastapi-app/tests` 에서 `test_ui.py`·`test_db_postgres.py` 제외 / `probe`: `test_artifact_probe.py`(`ARTIFACT_PROBE=1`, 의도적 실패) |
+| `AI_MODE` | `mock` | `mock` 합성 결과 / `off` 분석 생략 / `anthropic` Dry-run 후 승인 시 1회 전송 |
+| `MOCK_SCENARIO` | `ok` | `ok`, `bad_evidence`(사람 검토 경로), `refusal`(응답 거부 경로), `server_error`(Provider 오류 경로) |
+| `ARCHIVE_RAW_EVIDENCE` | `false` | `true` 면 원본 증빙 보관과 JUnit 발행 |
+
+Boolean 파라미터나 `AI_MODE=anthropic` 선택만으로는 실제 API 를 호출하지 않는다(§12.4).
+
+### 12.3 테스트 결과별 처리 (`ai.pipeline`)
+| pytest 종료 코드 | JUnit | 판정 (`test.status`) | AI | 빌드 |
+|---|---|---|---|---|
+| 0 | 유효, 실패 0, testcase ≥ 1 | `passed` | 생략(`tests_passed`) | SUCCESS |
+| 0 | 없음·손상·testcase 0·실패 있음 | `execution_error` | 생략 | FAILURE |
+| 1 | 유효, 실패 ≥ 1 | `failed` | Collector → Triage | FAILURE 유지 |
+| 1 | 없음·손상·실패 0 | `execution_error` | 생략 | FAILURE |
+| 2~5, 그 밖 | — | `execution_error` (`pytest_exit_N`) | 생략 | FAILURE |
+
+- Collector 실패(`collect_failed`) → Triage 를 부르지 않는다. Triage 종료 코드는 `blocked`(12)·`not_approved`(13)·`provider_error`(14)·`rejected`(15) 등으로 기록한다.
+- AI 결과(성공·실패·Mock)는 `final.build_result` 를 바꾸지 않는다. 필수 단계 오류는 `--step-error` 로 따로 기록하고 FAILURE 로 만든다.
+- `agentic_summary.json`: `test`(종료 코드·JUnit 상태·사유), `ai`(모드·상태·collect/triage 종료 코드·`analysis_status`·`is_mock`·`real_analysis`·`needs_review`·`request_sha256`·`external_send`·`send_attempted`·승인 결정), `final`(빌드 판정·AI 결과·사유). 경로·원문·승인자 이름은 넣지 않는다.
+- `real_analysis=true` 는 Mock 이 아니고 실제로 전송해 `completed`/`completed_with_warnings` 를 받은 경우뿐이다. Mock 결과는 정확도·토큰 집계에 넣지 않는다.
+
+### 12.4 Mock 과 Anthropic 승인 방식
+- **mock**(기본): 외부 전송 없음. 결과에 `is_mock=true`·경고 `mock_result_not_real_analysis`, 빌드 설명에 `[MOCK — 실제 분석 아님]`.
+- **anthropic**(기본 비활성): 작업 설정(빌드 파라미터 아님)이 모두 있어야 시작한다 — `AGENTIC_ANTHROPIC_ENABLED=true`, `AGENTIC_APPROVERS`(승인자 제한), `AGENTIC_REVIEW_ACCESS_CONFIRMED=true`(검토 파일 접근 권한을 관리자가 확인; 확인할 수 없으면 설정하지 않는다), `AGENTIC_ANTHROPIC_MODEL`.
+  1. Analyze: 네트워크 없는 Dry-run — `review/request_body.json`·`review.json` 을 쓰고 아티팩트로 보관, 콘솔에 `request_sha256`.
+  2. AI Approval: 승인자가 검토 파일을 확인한 뒤 **전체 SHA(64자)** 를 입력. 15분 제한. 거부·시간 초과 → `not_approved`, 전송 없음.
+  3. AI Send: 승인 뒤에만 `withCredentials`(Secret text `agentic-anthropic-api-key`)로 키를 받아 컨테이너에 변수 이름만 넘긴다(`-e ANTHROPIC_API_KEY`). 컨테이너에는 마스킹된 출력 폴더와 `ai/` 코드만 붙인다 — 원본 XML·로그·trace·스크린샷·워크스페이스는 붙이지 않는다.
+  4. `ai.pipeline send` 는 SHA 를 다시 비교(불일치 → 전송 안 함)하고, `send.attempted` 를 `O_CREAT|O_EXCL` 로 원자적으로 만든 뒤에만 Triage `--send` 를 1회 호출한다. 자동 재시도 없음. 실패해도 같은 출력 폴더로는 다시 보내지 않는다.
+- **한계**: `send.attempted` 는 같은 빌드 출력 폴더 안의 중복만 막는다. Jenkins Replay·새 빌드는 새 폴더라 막지 못한다 — 승인자가 매번 SHA 를 입력해야 전송된다는 점으로 통제한다. 승인자 이름은 Jenkins 기록에만 남고 요약에는 "기록됨" 여부만 둔다.
+
+### 12.5 아티팩트 보관과 보안
+| 대상 | 기본 보관 | 비고 |
+|---|---|---|
+| `agentic_summary.json`, `triage_result.json`, `review/review.json` | 예 | 마스킹된 분석 결과 중심 |
+| `review/request_body.json` | anthropic 승인 대기 때만 | 승인자 검토용(마스킹본) |
+| `failure_context.json` | 아니요 | 마스킹본이지만 빌드 폴더와 함께 삭제 |
+| 원본(JUnit XML·서버 로그·trace·스크린샷·`pytest-console.log`) | **아니요** | `ARCHIVE_RAW_EVIDENCE=true` 일 때만 보관·JUnit 발행 |
+
+- **JUnit XML 도 원본이다.** 실패 메시지·스택에 요청 값·토큰 등이 들어갈 수 있다. Jenkins `junit` 발행은 테스트 결과 화면에 그 내용을 그대로 보여주므로 기본으로 하지 않는다.
+- pytest 콘솔은 실패 원문을 담을 수 있어 Jenkins 콘솔로 보내지 않는다(마지막 요약 줄만). Collector·Triage·pipeline 의 콘솔 출력은 개수·상태·SHA 한 줄이다.
+- 정규식 마스킹이 모든 민감정보를 제거한다고 보장하지 않는다. 마스킹본도 접근 제한된 작업에만 보관한다.
+- 출력 폴더: 빌드별 새 경로, `--base` 밖·증빙 폴더와 겹침·symlink 조상·이미 있는 폴더 거부. 요약 갱신은 같은 폴더 임시 파일 → `os.replace`.
+- 정리는 이 빌드 라벨(`org.fastapi-todos.agentic-build=<BUILD_TAG>`)과 정확한 이름이 모두 맞을 때만 한다. 다른 빌드·팀 작업 자원은 건드리지 않는다.
+
+### 12.6 로컬 검증 결과 (2026-12-11, Windows·Python 3.14.7, 외부 네트워크 차단)
+- `ai/tests/test_pipeline.py` 신규 합성 테스트: 성공 시 AI 생략, 의도적 실패 + Mock, JUnit 누락·손상(종료 0/1), 종료 0 인데 실패·testcase 0, 종료 1 인데 실패 0, 비정상 종료(2·3·4·5·−1·137), `off`, Collector 실패 시 Triage 미호출, 응답 거부(refusal·truncated·invalid_json·unknown_id), Provider 오류, `needs_review`, 필수 단계 오류, Anthropic Dry-run(외부 호출 0), SHA 불일치(3종)·거부·시간 초과·중단, 승인 전송 1회와 중복 차단, 기존 `send.attempted`, 전송 오류 뒤 재시도 차단, 키 없음, 출력 폴더 재사용·base 밖·증빙 안·`..`·symlink, 입력 불변·요약에 절대 경로 없음. symlink 사례는 이 PC 권한으로 symlink 를 만들 수 없어 skip 했다.
+- 전체 AI 테스트 1회(`python -m pytest ai/tests -p no:playwright -p no:cacheprovider -rs`): **337 passed, 2 skipped**(기존 293 + 신규 46; skip 2 는 기존 `test_collect.py` 와 신규 `test_pipeline.py` 의 symlink 사례). 실패 0.
+- **Mock 통합 1회**: 입력 `phase1/03-artifact-probe`(읽기 전용, 파일 7개 SHA-256 실행 전후 동일), 출력 `test-results/phase5/mock-03/`(Git 제외). 종료 코드 입력값은 1(이 실행의 실제 pytest 종료 코드는 기록되지 않아, 실패가 있는 실행의 pytest 규약값을 입력으로 줬다).
+  - `test.status=failed`, JUnit 유효·testcase 4·실패 3, `collect_exit_code=0`(redactions 0), `triage_exit_code=0`, `analysis_status=completed_with_warnings`(경고 `mock_result_not_real_analysis` 1건), `is_mock=true`, `real_analysis=false`, `needs_review=false`, `external_send=false`, 분석 3건.
+  - `verdict`: `build_result=FAILURE`(사유 `tests_failed`), `ai_result=ok`, 종료 코드 1 — **Mock 분석 성공이 테스트 실패 판정을 바꾸지 않음**을 확인.
+  - 출력 3개 파일에 사용자명·절대 경로 0건.
+- `.gitattributes`: `ai/prompts/*.txt text eol=lf` 한 줄. 추가 전후 프롬프트 SHA 동일(`triage.txt` `2a38cfa6eb811522…`, `triage-raw.txt` `741ded77e8a5e6c5…`), index·작업 사본 모두 LF.
+
+### 12.7 Jenkinsfile 정적 검토와 미검증 사항
+- 로컬에서 한 것: 셸 블록 10개 추출(Groovy `\\` 해제·공통 옵션 삽입) 후 `bash -n` 통과, 문자열·주석을 뺀 Groovy 괄호 `()`·`{}`·`[]` 균형 확인. Groovy 컴파일러가 없어 Groovy 문법 컴파일은 하지 않았다.
+- **실제 Jenkins 에서 확인해야 할 것**:
+  - `disableRestartFromStage()`, `junit(skipMarkingBuildUnstable:)`, `catchError(buildResult: null)`, `input(submitter:)` 이 설치된 플러그인 버전에서 동작하는지.
+  - Sandbox 에서 `new Date().getTime()` 승인 필요 여부, `environment` 밖에서 정한 `env.*` 값이 단계 간 전달되는지.
+  - `--network none`·`--read-only`·`--cap-drop ALL` 에서 DB 없는 회귀·Playwright·`ai.pipeline` 이 도는지, 워크스페이스 권한(700)과 Jenkins uid.
+  - 거부(Abort)와 시간 초과가 의도대로 `rejected`/`timeout` 으로 기록되는지(경과 시간으로 구분한다), 승인 대기 중 빌드 전체 중단 시 결과.
+  - 아티팩트 접근 제한(승인자만)이 실제 권한 설정으로 보장되는지 — 확인 전에는 `AGENTIC_REVIEW_ACCESS_CONFIRMED` 를 두지 않는다.
+  - 빌드별 이미지 태그 삭제 뒤 공유 레이어 캐시가 남는지(디스크 사용량).
+
+### 12.8 환경 설정 요구사항과 한계
+- Jenkins: Pipeline(Declarative), Git, Credentials Binding, JUnit(원본 발행 시) 플러그인. 에이전트에 Docker·bash·python3(3.8+)·sha256sum. `DOCKER_HOST` 미설정.
+- anthropic 사용 시: 작업 설정 4개와 Secret text Credentials `agentic-anthropic-api-key`(등록·사용은 별도 승인). 비용 단가는 확인된 값만 쓰고, 승인되지 않은 캐시 단가는 쓰지 않는다(미확인이면 `estimated_cost_usd=null`).
+- 한계: Mock 은 판정 경로 검증용이며 원인 분석 품질을 보여주지 않는다. DB 가 필요한 테스트(`test_ui.py`, `test_db_postgres.py`)는 이 작업 범위 밖이다. 실제 Jenkins·Docker 동작은 미검증이다.
