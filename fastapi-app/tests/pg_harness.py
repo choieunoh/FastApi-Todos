@@ -35,6 +35,7 @@ from sqlalchemy.pool import NullPool
 
 import auth
 import db
+import server_logs                                # (agentic-devops Phase 1) 실패한 테스트의 서버 로그 보관
 from conftest import free_port
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -495,6 +496,8 @@ def _start_once(folder: Path, workers: int, extra_env: Mapping[str, str] | None 
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
     server = Server(proc=proc, port=port, workers=workers, folder=folder)
     _LIVE_SERVERS[proc.pid] = server                                 # Popen 직후 등록 — 정리가 확인될 때까지 살아 있다고 본다
+    for name in ("stdout", "stderr"):                                # 실패 시 이 구간만 보관 (판정·정리 절차와 무관)
+        server_logs.register(folder / f"{name}.log", f"{folder.parent.name}-{folder.name}-{name}")
     return server
 
 

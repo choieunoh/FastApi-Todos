@@ -446,6 +446,7 @@ python -m pytest -q tests/test_ui.py            # PostgreSQL UI (인증 UI 서�
 - 화면·드래그 검증은 Chromium 헤드리스에서만 자동으로 했습니다. 다른 브라우저와 실제 화면의 줄바꿈·px 배치는 확인하지 않았습니다.
 - API 테스트는 FastAPI `TestClient`로, 테스트마다 임시 `todo.json`을 씁니다. 실제 `todo.json`·`task_templates.json`은 `tests/conftest.py`가 해시로 보호합니다.
 - UI 테스트는 임시 데이터 파일로 uvicorn을 따로 띄우고 Playwright로 확인합니다.
+- (agentic-devops Phase 1) JUnit XML, 실패한 테스트의 스크린샷·trace, 테스트 서버 로그 보관 방법은 [ai/README.md](ai/README.md)에 있습니다. 실패한 테스트의 서버 로그는 옵션 없이 `test-results/logs/`에 남습니다.
 - `tests/`와 `requirements-dev.txt`는 Docker 이미지에 들어가지 않습니다.
 
 (6.0.0 당시) 테스트 명령은 `pytest`(API + UI), `pytest tests/test_api.py`, `pytest tests/test_ui.py --headed`, `pytest -m integration`이었습니다. 7.0.0 코드에서는 위 실행 조건을 따릅니다.

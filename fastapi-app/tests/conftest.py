@@ -6,9 +6,12 @@ import subprocess
 import sys
 import time
 import urllib.request
+import warnings
 from pathlib import Path
 
 import pytest
+
+import server_logs                                     # (agentic-devops Phase 1) 실패한 테스트의 서버 로그 보관
 
 APP_DIR = Path(__file__).resolve().parent.parent       # fastapi-app/
 REAL_TODO_FILE = APP_DIR / "todo.json"
@@ -43,6 +46,47 @@ def protect_real_todo_file():
     assert file_hash(REAL_TEMPLATE_FILE) == REAL_TEMPLATE_HASH, "실제 task_templates.json 이 테스트 중에 바뀌었습니다"
 
 
+# (agentic-devops Phase 1) 실패 증빙 — 판정에는 관여하지 않는다
+# 실패 검증용 프로브는 ARTIFACT_PROBE=1 일 때만 수집한다(평소 실행의 수집·결과 수에는 나타나지 않음).
+# PostgreSQL 프로브는 PG_ARTIFACT_PROBE=1 도 함께 있어야 한다(DB 없는 프로브 실행에 섞이지 않게)
+_PROBE = os.environ.get("ARTIFACT_PROBE") == "1"
+_PG_PROBE = _PROBE and os.environ.get("PG_ARTIFACT_PROBE") == "1"
+collect_ignore = [name for name, on in (("test_artifact_probe.py", _PROBE), ("test_artifact_probe_pg.py", _PG_PROBE))
+                  if not on]
+_PHASE_REPORTS = pytest.StashKey[dict]()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    # 단계별(setup·call·teardown) 결과를 남겨 두고, 결과 자체는 바꾸지 않는다
+    rep = yield
+    item.stash.setdefault(_PHASE_REPORTS, {})[rep.when] = rep
+    return rep
+
+
+@pytest.fixture(scope="session", autouse=True)
+def server_log_dir(pytestconfig) -> Path | None:
+    dest = server_logs.output_dir(pytestconfig.invocation_params.dir)
+    if dest is not None:
+        server_logs.reset_dir(dest)                    # 이전 실행의 로그(이 모듈이 만든 폴더)만 지운다
+    return dest
+
+
+@pytest.fixture(autouse=True)
+def keep_server_log_on_failure(request, server_log_dir):
+    # 테스트 시작 때 로그 크기를 적어 두고, setup·call 이 실패하면 그 뒤 늘어난 서버 로그만 보관한다
+    before = server_logs.snapshot()
+    yield
+    reports = request.node.stash.get(_PHASE_REPORTS, {})
+    failed = [w for w in ("setup", "call") if w in reports and reports[w].failed]
+    if not failed or server_log_dir is None:
+        return
+    try:
+        server_logs.save_segments(server_log_dir, request.node.nodeid, failed, before)
+    except OSError as exc:
+        warnings.warn(f"서버 로그 보관 실패: {type(exc).__name__}", stacklevel=1)
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -68,18 +112,22 @@ def ui_template_file(ui_data_file) -> Path:
 
 
 @pytest.fixture(scope="session")
-def base_url(ui_data_file, ui_template_file):
+def base_url(ui_data_file, ui_template_file, tmp_path_factory):
     # UI 테스트용 서버 — 임시 TODO_FILE 로 uvicorn 을 띄운다 (pytest-playwright 의 base_url 을 덮어쓴다)
     port = free_port()
+    log_dir = tmp_path_factory.mktemp("ui_server")     # (agentic-devops Phase 1) 서버 출력은 버리지 않고 임시 폴더에 남긴다
     # (7.0.0 Phase 2-E) 시작 가드가 APP_ENV 를 요구한다 — 테스트 서버는 test 로 명시(공개 대체 키, DB 연결 없음)
     # (Phase 3-2) JSON 서버는 DB 에 붙지 않는다 — DB 접속 환경변수(DATABASE_URL·TEST_DATABASE_URL·PG*)는 넘기지 않는다
     env = {k: v for k, v in os.environ.items()
            if k not in ("DATABASE_URL", "TEST_DATABASE_URL") and not k.upper().startswith("PG")}
     env.update(TODO_FILE=str(ui_data_file), TEMPLATE_FILE=str(ui_template_file), APP_ENV="test")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(port)],
-        cwd=APP_DIR, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    with open(log_dir / "stdout.log", "wb") as out, open(log_dir / "stderr.log", "wb") as err:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(port)],
+            cwd=APP_DIR, env=env, stdout=out, stderr=err,
+        )
+    server_logs.register(log_dir / "stdout.log", "json-ui-server-stdout")
+    server_logs.register(log_dir / "stderr.log", "json-ui-server-stderr")
     url = f"http://127.0.0.1:{port}"
     deadline = time.time() + 15
     while time.time() < deadline:
@@ -90,7 +138,7 @@ def base_url(ui_data_file, ui_template_file):
             time.sleep(0.1)
     else:
         proc.kill()
-        pytest.fail("UI 테스트 서버가 뜨지 않았습니다")
+        pytest.fail(f"UI 테스트 서버가 뜨지 않았습니다 (로그: {log_dir})")
     yield url
     proc.terminate()
     proc.wait(timeout=10)
