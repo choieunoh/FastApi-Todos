@@ -740,11 +740,11 @@ Phase 1 의 `03-artifact-probe`·`05-pg-probe` 원본으로 A·B 요청을 각�
 - 측정 방식이 다른 실행 시간(`api_round_trip_ms`·`main_ms`·`cli_ms_user`)은 직접 비교하지 않는다.
 - benchmark 결과 JSON 에는 `is_mock` 필드가 없다(provider·usage_source·external_send 로 Mock 이 아님을 확인했다). 기록상 한계로 남기고 이번 단계에서 코드·결과 파일은 고치지 않았다.
 
-## 12. Phase 5 — Jenkins 기반 테스트 실패 분석 자동화 (`ci/Jenkinsfile.agentic-devops`, `ai/pipeline.py`, 2026-12-11 구현·로컬 오프라인 검증)
-> **실제 Jenkins 에서는 아직 실행하지 않았다.** Jenkinsfile 은 로컬 정적 검토만 했다(§12.7). Docker 이미지 빌드·컨테이너 실행·실제 API 호출도 하지 않았다.
+## 12. Phase 5 — Jenkins 기반 테스트 실패 분석 자동화 (`ci/Jenkinsfile.agentic-devops`, `ai/pipeline.py`, 2026-12-11 구현·로컬 오프라인 검증, 개인 Jenkins 핵심 Mock 시나리오 4개 검증 완료)
+> **개인 Jenkins 에서 핵심 Mock 시나리오 4개(#2~#5)를 실제로 실행해 계획한 기대 결과와 일치함을 확인했다(§12.9).** 실제 Anthropic API 승인·전송 경로, 새 작업의 첫 빌드 기본값 경로 등은 아직 미검증이다(§12.9 "미검증 항목과 한계"). Mock 결과는 실제 AI 분석 정확도를 보여주지 않는다.
 
 ### 12.1 개인 Jenkins 파이프라인 구성
-새 작업(예: `agentic-devops-triage`, "Pipeline script from SCM", Script Path `ci/Jenkinsfile.agentic-devops`)으로 만든다. 팀 작업(`ci/Jenkinsfile.team3004`)·팀 서버·PostgreSQL·배포와 무관하다.
+새 작업(실측 작업 이름 `agentic-devops-personal`, "Pipeline script from SCM", Script Path `ci/Jenkinsfile.agentic-devops`)으로 만든다. 팀 작업(`ci/Jenkinsfile.team3004`)·팀 서버·PostgreSQL·배포와 무관하다.
 
 | 단계 | 하는 일 | 실패 시 |
 |---|---|---|
@@ -758,7 +758,7 @@ Phase 1 의 `03-artifact-probe`·`05-pg-probe` 원본으로 A·B 요청을 각�
 | Verdict | `python -m ai.pipeline verdict` → 최종 판정 | 테스트 실패·실행 오류 → FAILURE |
 | post | 마스킹 결과 보관, 빌드 설명(`[MOCK — 실제 분석 아님]`, `[사람 검토 필요]`), 이 빌드 라벨이 붙은 정확한 이름의 컨테이너·이미지 태그와 `agentic/<빌드번호>` 만 삭제 | — |
 
-옵션: `disableConcurrentBuilds`, `disableRestartFromStage`(승인·전송 단계만 재실행하는 경로 차단), `buildDiscarder(20, 아티팩트 5)`, `timeout 60분`.
+옵션: `disableConcurrentBuilds`, `skipDefaultCheckout`(Declarative 자동 Checkout 생략 — 명시적 Checkout 단계 1회만, `1ac9461`), `disableRestartFromStage`(승인·전송 단계만 재실행하는 경로 차단), `buildDiscarder(20, 아티팩트 5)`, `timeout 60분`.
 
 ### 12.2 실행 파라미터
 | 파라미터 | 기본값 | 값 |
@@ -769,6 +769,9 @@ Phase 1 의 `03-artifact-probe`·`05-pg-probe` 원본으로 A·B 요청을 각�
 | `ARCHIVE_RAW_EVIDENCE` | `false` | `true` 면 원본 증빙 보관과 JUnit 발행 |
 
 Boolean 파라미터나 `AI_MODE=anthropic` 선택만으로는 실제 API 를 호출하지 않는다(§12.4).
+
+- (`1ac9461`) 매개변수는 Verify 맨 앞 `resolveParams()` 한 곳에서 확정한다. 값이 없으면(새 작업의 첫 빌드처럼 매개변수가 아직 등록되지 않은 경우) 위 기본값을 쓰고 `PARAM_DEFAULT` 를 출력하며, 허용되지 않은 값이면 `PARAM_FAIL` 로 즉시 실패한다(입력값은 출력하지 않음). 셸과 `when` 조건은 확정된 `AG_TEST_SCOPE`·`AG_AI_MODE`·`AG_MOCK_SCENARIO`·`AG_ARCHIVE_RAW` 만 읽는다. 확정 결과는 `PARAMS_OK` 한 줄로 기록한다.
+- 이 변경 전 빌드 #1 은 새 작업의 첫 빌드라 매개변수가 셸 환경변수로 들어오지 않아 `TEST_SCOPE: unbound variable` 로 Verify 에서 실패했다(§12.9).
 
 ### 12.3 테스트 결과별 처리 (`ai.pipeline`)
 | pytest 종료 코드 | JUnit | 판정 (`test.status`) | AI | 빌드 |
@@ -817,16 +820,53 @@ Boolean 파라미터나 `AI_MODE=anthropic` 선택만으로는 실제 API 를 �
 - `.gitattributes`: `ai/prompts/*.txt text eol=lf` 한 줄. 추가 전후 프롬프트 SHA 동일(`triage.txt` `2a38cfa6eb811522…`, `triage-raw.txt` `741ded77e8a5e6c5…`), index·작업 사본 모두 LF.
 
 ### 12.7 Jenkinsfile 정적 검토와 미검증 사항
-- 로컬에서 한 것: 셸 블록 10개 추출(Groovy `\\` 해제·공통 옵션 삽입) 후 `bash -n` 통과, 문자열·주석을 뺀 Groovy 괄호 `()`·`{}`·`[]` 균형 확인. Groovy 컴파일러가 없어 Groovy 문법 컴파일은 하지 않았다.
-- **실제 Jenkins 에서 확인해야 할 것**:
-  - `disableRestartFromStage()`, `junit(skipMarkingBuildUnstable:)`, `catchError(buildResult: null)`, `input(submitter:)` 이 설치된 플러그인 버전에서 동작하는지.
-  - Sandbox 에서 `new Date().getTime()` 승인 필요 여부, `environment` 밖에서 정한 `env.*` 값이 단계 간 전달되는지.
-  - `--network none`·`--read-only`·`--cap-drop ALL` 에서 DB 없는 회귀·Playwright·`ai.pipeline` 이 도는지, 워크스페이스 권한(700)과 Jenkins uid.
+- 로컬에서 한 것(최초 `1193264`): 셸 블록 10개 추출(Groovy `\\` 해제·공통 옵션 삽입) 후 `bash -n` 통과, 문자열·주석을 뺀 Groovy 괄호 `()`·`{}`·`[]` 균형 확인. Groovy 컴파일러가 없어 Groovy 문법 컴파일은 하지 않았다.
+- 수정 `1ac9461`(빌드 #1 실패 대응) 로컬 정적 검증: 셸 블록 11개(공통 옵션 조각 포함) `bash -n` 통과, 셸 안 매개변수 직접 참조 0건(`params.` 는 확정 메서드의 `params.get` 2곳뿐), 이전 최상위 상수 이름 0건, Groovy 괄호 `{}` 77/77·`()` 110/110·`[]` 14/14, `git diff --check` 통과. 최상위 문자열 상수 `AG_RUN_OPTS_SH`·`SUMMARY_FIELDS_SH` 는 문자열을 돌려주는 메서드 `agRunOptsSh()`·`summaryFieldsSh()` 로 바꿨다(`def` 누락 경고 대응).
+- **실제 Jenkins 에서 확인된 것**(§12.9, 빌드 #2~#5): `disableRestartFromStage()`·`skipDefaultCheckout()` 를 포함한 파이프라인 실행, 기존 Groovy 경고 없음, `catchError(buildResult: null)` 뒤 Verdict 정상 진행(#5), `environment` 밖에서 정한 `env.*`(`AG_*`) 의 단계 간 전달, `--network none` 등 격리 옵션에서 DB 없는 회귀(#2)·probe(#3~#5)·`ai.pipeline` 실행, 빌드 라벨 기준 정리(잔여 0건).
+- **아직 실제 Jenkins 에서 확인하지 않은 것**:
+  - `junit(skipMarkingBuildUnstable:)`(원본 보관 `true` 로 실행하지 않음), `input(submitter:)`·Sandbox 의 `new Date().getTime()`(승인 단계를 지나지 않음).
   - 거부(Abort)와 시간 초과가 의도대로 `rejected`/`timeout` 으로 기록되는지(경과 시간으로 구분한다), 승인 대기 중 빌드 전체 중단 시 결과.
+  - Analyze 단계 UNSTABLE 의 Jenkins 화면 표시.
   - 아티팩트 접근 제한(승인자만)이 실제 권한 설정으로 보장되는지 — 확인 전에는 `AGENTIC_REVIEW_ACCESS_CONFIRMED` 를 두지 않는다.
   - 빌드별 이미지 태그 삭제 뒤 공유 레이어 캐시가 남는지(디스크 사용량).
 
 ### 12.8 환경 설정 요구사항과 한계
 - Jenkins: Pipeline(Declarative), Git, Credentials Binding, JUnit(원본 발행 시) 플러그인. 에이전트에 Docker·bash·python3(3.8+)·sha256sum. `DOCKER_HOST` 미설정.
 - anthropic 사용 시: 작업 설정 4개와 Secret text Credentials `agentic-anthropic-api-key`(등록·사용은 별도 승인). 비용 단가는 확인된 값만 쓰고, 승인되지 않은 캐시 단가는 쓰지 않는다(미확인이면 `estimated_cost_usd=null`).
-- 한계: Mock 은 판정 경로 검증용이며 원인 분석 품질을 보여주지 않는다. DB 가 필요한 테스트(`test_ui.py`, `test_db_postgres.py`)는 이 작업 범위 밖이다. 실제 Jenkins·Docker 동작은 미검증이다.
+- 한계: Mock 은 판정 경로 검증용이며 원인 분석 품질을 보여주지 않는다. DB 가 필요한 테스트(`test_ui.py`, `test_db_postgres.py`)는 이 작업 범위 밖이다. 실제 Jenkins·Docker 동작은 Mock 핵심 시나리오 4개만 검증했다(§12.9).
+
+### 12.9 개인 Jenkins 실제 실행 기록 (2026-12-11, 커밋 `1ac9461`, 핵심 Mock 시나리오 4개 검증 완료)
+**환경**: 개인 Ubuntu 서버, Jenkins 2.568.3, Docker 29.8.1, 작업 `agentic-devops-personal`("Pipeline script from SCM", 브랜치 `feature/agentic-devops`). 팀 작업·팀 서버·PostgreSQL·배포는 쓰지 않았다. 아래 값은 빌드 콘솔의 판정 줄과 보관된 `agentic_summary.json` 에서 옮긴 실측값이다.
+
+**트러블슈팅**
+- Jenkins 의 GitHub 연결 오류: 실행 중인 Java 와 `jspawnhelper` 버전 불일치가 원인이었다. Jenkins 서비스를 재시작한 뒤 해소됐다(저장소 변경 없음).
+- 빌드 #1(커밋 `1193264`): 새 작업의 첫 빌드라 매개변수가 셸 환경변수로 들어오지 않아 Verify 에서 `TEST_SCOPE: unbound variable` 로 실패했다. 테스트·AI 분석은 실행되지 않았다. 같은 빌드에서 최상위 변수 `def` 누락 경고 2건과 Checkout 중복(자동 + 명시적)도 확인했다.
+- 수정 커밋 `1ac9461`: 매개변수 확정·허용값 검증을 한 곳에서(§12.2), 최상위 상수를 메서드로, `skipDefaultCheckout()` 추가. 빌드 #2~#5 에서 `PARAMS_OK`·`VERIFY_OK`·`RUNNER_OK` 를 확인했고 기존 Groovy 경고는 나오지 않았다.
+
+**시나리오별 결과**
+
+| 빌드 | TEST_SCOPE / AI_MODE / MOCK_SCENARIO | pytest 결과 (pytest 시간) | pytest 종료·JUnit | collect / triage 종료 | AI 결과 | 최종 |
+|---|---|---|---|---|---|---|
+| #2 | `db-free` / `mock` / `ok` | 1221 passed, 9 deselected (81.55초) | 0 · 유효 | — (생략, `skip_reason=tests_passed`) | skipped | **SUCCESS** |
+| #3 | `probe` / `mock` / `ok` | 1 passed, 2 failed, 1 error (4.11초) | 1 · 유효 | 0 / 0 — 분석 대상 3건, `completed_with_warnings`, `needs_review=false` | ok | **FAILURE** |
+| #4 | `probe` / `mock` / `bad_evidence` | 1 passed, 2 failed, 1 error (4.13초) | 1 · 유효 | 0 / 0 — 분석 대상 3건, `completed_with_warnings`, `needs_review=true`, `review_reasons=["evidence_unverified:F001"]` | ok | **FAILURE** |
+| #5 | `probe` / `mock` / `server_error` | 1 passed, 2 failed, 1 error (4.09초) | 1 · 유효 | 0 / 14 — 모의 HTTP 500 `provider_error`, `catchError` 뒤 Verdict 정상 진행 | error | **FAILURE** |
+
+- #3~#5 의 구조화 JSON 은 9852 bytes, AI 요청 본문은 11541 bytes 로 같았다. 바이트 크기이며 토큰 수가 아니다.
+- #3~#5 의 FAILURE 는 의도적 실패 프로브 때문이며, AI 결과(ok·error)가 최종 판정을 바꾸지 않았다. #2 는 테스트 통과로 AI 를 생략하고 SUCCESS 였다.
+
+**공통 확인**
+- #2~#5 모두 실제 AI 분석 없음(`real_analysis=false`), `external_send=false`, `send_attempted=false`. AI Approval·AI Send 단계는 생략됐다.
+- `agentic_summary.json` 이 아티팩트로 보관됐다.
+- #1~#5 각 빌드 뒤 빌드 라벨(`org.fastapi-todos.agentic-build`) 필터로 조회한 Docker 컨테이너·이미지는 0건이었다.
+- #2~#5 는 계획한 실험의 기대 결과와 일치했다.
+
+**미검증 항목과 한계**
+- 새 작업의 첫 빌드에서 기본값이 적용되는 경로(#2 부터는 매개변수가 이미 등록된 상태였다).
+- 실제 Jenkins 에서의 Anthropic API 승인·SHA 확인·전송 경로(작업 설정·Credentials 를 두지 않았다).
+- Analyze 단계 UNSTABLE 의 Jenkins 화면 표시.
+- #3·#4 `completed_with_warnings` 의 세부 경고 내용.
+- 아티팩트 접근 권한의 실제 보안 검증.
+- Mock 실험은 실제 AI 분석 정확도나 실제 서버 장애를 검증하지 않는다(`server_error` 는 모의 HTTP 500).
+- 표의 시간은 pytest 실행 시간이며 Jenkins 빌드 전체 시간이 아니다.
+- 시나리오마다 1회만 실행했다(반복 실험 아님).
