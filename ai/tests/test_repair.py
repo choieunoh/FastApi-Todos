@@ -139,9 +139,9 @@ class Env:
     def approve(self):
         return self.report()["approval_sha256"]
 
-    def apply(self, approve="auto", ack=None):
+    def apply(self, approve="auto", ack=None, base_ack=None):
         return R.cmd_apply(self.plan, "D1", self.approve() if approve == "auto" else approve, ack, app_dir=self.app,
-                           out=lambda *_: None)
+                           out=lambda *_: None, baseline_ack=base_ack)
 
 
 def make_runner(monkeypatch, status=None, exc=None, write_extra=False, sleep=0.0, full_extra=None, touch=None):
@@ -235,11 +235,19 @@ def test_prepare_stops_when_defect_not_reproduced(tmp_path, monkeypatch):
     assert env.report()["stop_reason"] == "defect_not_reproduced" and not (env.out / "prepare/approval.json").exists()
 
 
-def test_prepare_stops_when_full_regression_unusable(tmp_path, monkeypatch):
-    make_runner(monkeypatch, full_extra=lambda fixed: {G: "failed"})                     # 결함 상태 전체 실행에 다른 실패
+@pytest.mark.parametrize("extra, detail", [
+    ({B: "failed"}, "control_not_passing"),                                       # 정상 대조 실패
+    ({A: "passed"}, "expected_fail_not_failing"),                                 # 예상 실패가 통과
+    ({A: "missing"}, "target_missing"),                                           # 예상 실패 누락
+    ({G: "error"}, "error_status"),                                               # 오류(수집·setup) 는 추가 실패로 받지 않는다
+])
+def test_prepare_stops_when_full_regression_unusable(tmp_path, monkeypatch, extra, detail):
+    make_runner(monkeypatch, full_extra=lambda fixed: extra)
     env = Env(tmp_path)
     assert env.prepare() == R.EXIT_DEFECT
-    assert env.report()["stop_reason"] == "full_regression_unavailable"
+    r = env.report()
+    assert r["stop_reason"] == "full_regression_unavailable" and detail in r["stop_detail"].split(",")
+    assert not (env.out / "prepare/approval.json").exists()
 
 
 @pytest.mark.parametrize("spec, code", [
@@ -525,7 +533,10 @@ def test_judge_full_rules():
     assert not R.judge_full(run_of({A: "passed", B: "skipped", G: "skipped"}, exit_code=0), base)["ok"]  # 새 skip
     assert not R.judge_full(run_of({A: "passed", B: "passed"}), base)["ok"]                    # 테스트 집합 다름
     assert not R.judge_full(run_of({A: "passed", B: "failed", G: "skipped"}), base)["ok"]
-    assert not R.full_baseline(run_of({A: "failed", B: "failed", G: "passed"}), [A])["usable"]
+    assert not R.full_baseline(run_of({A: "failed", B: "failed", G: "passed"}), [A], [B])["usable"]   # 대조 실패
+    assert R.full_baseline(run_of({A: "failed", B: "passed", G: "failed"}), [A], [B])["additional_failure_count"] == 1
+    assert not R.judge_full(run_of({A: "passed", B: "passed", G: "skipped"}, exit_code=0),
+                            R.full_baseline(run_of({A: "failed", B: "passed", G: "failed"}), [A], [B]))["ok"]  # 추가 실패→skip
 
 
 # ---------- 경로·격리·CLI ----------
@@ -694,3 +705,114 @@ def test_dependency_through_link_or_junction_is_rejected(tmp_path, monkeypatch):
     with pytest.raises(R.RepairError, match="dependency_is_link"):
         env.prepare()
     assert not env.out.exists()
+
+
+# ---------- (M2.2) 전체 회귀 기준선의 추가 실패 ----------
+
+def test_baseline_with_only_expected_failures_needs_no_baseline_ack(tmp_path, monkeypatch):
+    make_runner(monkeypatch)
+    env = Env(tmp_path)
+    assert env.prepare() == R.EXIT_OK
+    b = env.report()["full_regression_baseline"]
+    assert b["usable"] and b["additional_baseline_failures"] == [] and b["review_required"] is False
+    assert env.report()["required_baseline_ack"] == []
+    with pytest.raises(R.RepairError, match="baseline_ack_mismatch"):
+        env.apply(base_ack=[G])
+    assert not (env.out / "attempt.json").exists()
+    assert env.apply() == R.EXIT_OK
+
+
+@pytest.mark.parametrize("bad", [
+    {"run": {"exit_code": 0}, "problem": "exit_code_not_1"},                       # JUnit 결과와 종료 코드 불일치
+    {"run": {"exit_code": 2}, "problem": "exit_code_not_1"},                       # 수집 오류·중단
+    {"run": {"load_ok": False}, "problem": "load_not_ok"},
+])
+def test_baseline_rejects_run_problems(bad):
+    run = run_of({A: "failed", B: "passed", G: "failed"})
+    run.update(bad["run"])
+    b = R.full_baseline(run, [A], [B])
+    assert not b["usable"] and bad["problem"] in b["problems"]
+    assert not R.full_baseline({"exit_code": 1, "load_ok": True, "outcomes": {}}, [A], [B])["usable"]
+
+
+def test_additional_failure_recorded_in_approval_and_needs_exact_ack(tmp_path, monkeypatch):
+    make_runner(monkeypatch, full_extra=lambda fixed: {} if fixed else {G: "failed"})
+    env = Env(tmp_path)
+    assert env.prepare() == R.EXIT_OK
+    p = env.report()
+    b = p["full_regression_baseline"]
+    assert b["usable"] and b["review_required"] and b["additional_failure_count"] == 1
+    assert [x["nodeid"] for x in b["additional_baseline_failures"]] == [G] and b["failed_or_error"] == sorted([A, G])
+    mat = json.loads((env.out / "prepare/approval.json").read_text(encoding="utf-8"))["material"]
+    assert mat["required_baseline_ack"] == [G] and p["required_baseline_ack"] == [G]
+    assert mat["test_scope"]["full_regression_baseline"]["additional_baseline_failures"][0]["nodeid"] == G
+    assert {"outcomes_sha256", "nodeids_sha256"} <= set(mat["test_scope"]["full_regression_baseline"])
+    for bad, code in ((None, "baseline_ack_required"), ([A], "baseline_ack_mismatch"), ([G, A], "baseline_ack_mismatch")):
+        with pytest.raises(R.RepairError, match=code):
+            env.apply(base_ack=bad)
+    with pytest.raises(R.RepairError, match="review_ack_mismatch"):              # needs_review 확인 칸으로는 안 된다
+        env.apply(ack=[G])
+    assert not (env.out / "attempt.json").exists()
+    assert env.apply(base_ack=[G]) == R.EXIT_OK                                   # 수정 후 추가 실패도 해결
+    a = env.report("apply")
+    assert a["success"] and a["baseline_ack"] == [G] and a["full_regression_after"]["baseline_failures_passed"]
+
+
+def test_review_ack_and_baseline_ack_are_separate(tmp_path, monkeypatch):
+    make_runner(monkeypatch, full_extra=lambda fixed: {} if fixed else {G: "failed"})
+    env = Env(tmp_path)
+    env.write("results/D1-D.json", result_doc(env.defect_sha, needs_review=True))
+    env.write_plan()
+    env.prepare()
+    with pytest.raises(R.RepairError, match="baseline_ack_required"):
+        env.apply(ack=REVIEW)
+    with pytest.raises(R.RepairError, match="review_ack_required"):
+        env.apply(base_ack=[G])
+    assert env.apply(ack=REVIEW, base_ack=[G]) == R.EXIT_OK
+    assert env.report("apply")["review_ack"] == REVIEW and env.report("apply")["baseline_ack"] == [G]
+
+
+def test_additional_failure_remaining_after_fix_fails_and_restores(tmp_path, monkeypatch):
+    make_runner(monkeypatch, full_extra=lambda fixed: {G: "failed"})
+    env = Env(tmp_path)
+    env.prepare()
+    assert env.apply(base_ack=[G]) == R.EXIT_VERIFY
+    a = env.report("apply")
+    assert a["tests_after"]["ok"] and not a["full_regression_after"]["ok"]           # 대상은 통과해도 전체에서 실패
+    assert not a["full_regression_after"]["baseline_failures_passed"] and a["success"] is False
+    assert a["restored_to_defect_state"] and a["src_cleaned"] and a["original_app_unchanged"]
+
+
+def test_test_set_change_after_fix_fails(tmp_path, monkeypatch):
+    new = "tests/test_api.py::test_new"
+    make_runner(monkeypatch, full_extra=lambda fixed: {new: "passed"} if fixed else {G: "failed"})
+    env = Env(tmp_path)
+    env.prepare()
+    assert env.apply(base_ack=[G]) == R.EXIT_VERIFY
+    a = env.report("apply")
+    assert not a["full_regression_after"]["same_test_set"] and a["success"] is False and a["restored_to_defect_state"]
+
+
+def test_exception_type_only_from_junit_message():
+    assert R._EXC_TYPE.match("AssertionError: assert 1 == 2").group(1) == "AssertionError"
+    assert R._EXC_TYPE.match("assert ['Work'] == x") is None
+
+
+def test_real_additional_failure_cycle_with_subprocess(tmp_path):
+    env = Env(tmp_path)
+    t = env.app / "tests/test_api.py"                                             # 결함이 건드리는 다른 테스트(합성)
+    t.write_bytes(t.read_bytes() + b'\n\ndef test_delta():\n    assert main.dedup(["A", "a"]) == ["A"]\n')
+    d = "tests/test_api.py::test_delta"
+    assert env.prepare() == R.EXIT_OK
+    b = env.report()["full_regression_baseline"]
+    assert b["total"] == 4 and b["additional_failure_count"] == 1
+    x = b["additional_baseline_failures"][0]
+    assert x["nodeid"] == d and x["status"] == "failed" and x["exception_type"] == "AssertionError"
+    junit = env.out / x["evidence"]["junit"]
+    assert sha(junit.read_bytes()) == x["evidence"]["junit_sha256"]
+    assert "message" not in x                                                     # 메시지 본문은 남기지 않는다
+    with pytest.raises(R.RepairError, match="baseline_ack_required"):
+        env.apply()
+    assert env.apply(base_ack=[d]) == R.EXIT_OK
+    a = env.report("apply")
+    assert a["success"] and a["full_regression_after"]["total"] == 4 and a["src_cleaned"]

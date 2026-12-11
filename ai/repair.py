@@ -2,6 +2,7 @@
 
     python -m ai.repair prepare --plan <plan.json> --case D1                                   # 적용 없음
     python -m ai.repair apply   --plan <plan.json> --case D1 --approve-sha256 <SHA> [--ack-review <사유,...>]
+                                [--ack-baseline-failures <nodeid,...>]
     python -m ai.repair summary --plan <plan.json>                                             # 집계·사후 대조
 
 prepare: 허용 목록 격리 복사(ai.inject + 읽기 전용 의존 파일 templates/index.html) → 결함 상태 재현(SHA 확인) → 결함 상태 테스트(예상 실패 확인, 전체 회귀
@@ -64,6 +65,7 @@ EDIT_KEYS = {"file", "line_start", "line_end", "old", "new"}
 VALID_RESULT = ("completed", "completed_with_warnings")
 _CASE = re.compile(r"^D[1-9]\d{0,2}$")
 _SKIP_NAMES = {"skip", "skipif", "xfail", "importorskip"}
+_EXC_TYPE = re.compile(r"^([A-Za-z_][\w.]{0,99}):")                # JUnit 메시지에서 예외 이름만(본문은 남기지 않는다)
 
 
 class RepairError(Exception):
@@ -282,13 +284,20 @@ def build_patch(spec: dict, result: dict, src: Path) -> dict:
 
 
 def approval_material(plan: dict, case: str, spec_sha: str, result_sha: str, patch: dict, tree: dict,
-                      scope: dict, ack: list[str]) -> dict:
+                      scope: dict, ack: list[str], baseline_ack: list[str]) -> dict:
     """승인 SHA 의 원료: 실제 수정 내용·AI 응답 SHA·제안 참조·대상 SHA·계획·확정 테스트 범위·review 사유."""
     return {"kind": APPROVAL_KIND, "case": case, "plan": plan_case_material(plan, case), "patch_spec_sha256": spec_sha,
             "result_sha256": result_sha, "proposals": patch["proposals"],
             "edit": {k: patch[k] for k in ("file", "side", "line_start", "line_end", "old", "new")},
             "target_sha256_before": patch["before_sha256"], "target_sha256_after": patch["after_sha256"],
-            "defect_tree_sha256": tree, "test_scope": scope, "required_review_ack": ack}
+            "defect_tree_sha256": tree, "test_scope": scope, "required_review_ack": ack,
+            "required_baseline_ack": baseline_ack}
+
+
+def required_baseline_ack(scope: dict) -> list[str]:
+    """(M2.2) 결함 상태 전체 회귀의 추가 실패 nodeid — apply 전에 사용자가 정확히 확인해야 한다."""
+    b = scope.get("full_regression_baseline") or {}
+    return sorted(x["nodeid"] for x in b.get("additional_baseline_failures") or [])
 
 
 # ---------- 테스트 실행·판정 ----------
@@ -317,8 +326,12 @@ def run_tests(src: Path, run_dir: Path, args: list[str]) -> dict:
     if not junit.is_file() or not load.is_file():
         raise RepairError("test_no_report", EXIT_VERIFY, f"exit={r.returncode}")
     loaded = json.loads(load.read_text(encoding="utf-8"))
-    return {"exit_code": r.returncode, "outcomes": {k: {"status": v["status"]} for k, v in I.junit_outcomes(junit).items()},
-            "load_ok": I.check_loaded(loaded, src)}
+    outcomes = {}
+    for k, v in I.junit_outcomes(junit).items():
+        m = _EXC_TYPE.match(v.get("message") or "") if v["status"] in ("failed", "error") else None
+        outcomes[k] = {"status": v["status"], "exception_type": m.group(1) if m else None}
+    return {"exit_code": r.returncode, "outcomes": outcomes, "load_ok": I.check_loaded(loaded, src),
+            "junit": f"runs/{run_dir.name}/junit/results.xml", "junit_sha256": _sha(junit.read_bytes())}
 
 
 def judge_targets(run: dict, expect: dict[str, str | None]) -> dict:
@@ -334,14 +347,35 @@ def judge_targets(run: dict, expect: dict[str, str | None]) -> dict:
             "ok": ok}
 
 
-def full_baseline(run: dict, expected_fail: list[str]) -> dict:
-    """결함 상태의 전체 파일 실행: 실패·오류가 정확히 예상 실패여야 전체 회귀를 쓸 수 있다."""
+def full_baseline(run: dict, expected_fail: list[str], expected_pass: list[str] = ()) -> dict:
+    """결함 상태의 전체 파일 실행. 예상 실패는 모두 failed, 정상 대조는 모두 passed, 오류(error) 0, 종료 코드 1,
+    대상 누락 없음이어야 쓸 수 있다. (M2.2) 그 밖의 failed 는 추가 실패로 기록만 한다 — 결함 때문이라고 단정하지 않고
+    사용자가 apply 전에 정확한 목록을 확인해야 하며, 수정 후에는 모두 passed 여야 한다(judge_full)."""
     st = {n: v["status"] for n, v in run["outcomes"].items()}
     bad = sorted(n for n, s in st.items() if s in ("failed", "error"))
-    usable = run["load_ok"] and run["exit_code"] == 1 and bad == sorted(expected_fail) and bool(st)
-    return {"usable": usable, "exit_code": run["exit_code"], "load_ok": run["load_ok"], "total": len(st),
-            "failed_or_error": bad, "skipped": sorted(n for n, s in st.items() if s == "skipped"),
-            "nodeids_sha256": _sha(canonical(sorted(st)))}
+    problems = []
+    if not run["load_ok"]:
+        problems.append("load_not_ok")
+    if not st:
+        problems.append("no_tests")
+    if run["exit_code"] != 1:
+        problems.append("exit_code_not_1")
+    if any(s == "error" for s in st.values()):
+        problems.append("error_status")
+    if any(n not in st for n in (*expected_fail, *expected_pass)):
+        problems.append("target_missing")
+    if any(st.get(n) not in (None, "failed") for n in expected_fail):
+        problems.append("expected_fail_not_failing")
+    if any(st.get(n) not in (None, "passed") for n in expected_pass):
+        problems.append("control_not_passing")
+    additional = [{"nodeid": n, "status": st[n], "exception_type": run["outcomes"][n].get("exception_type"),
+                   "evidence": {"junit": run.get("junit"), "junit_sha256": run.get("junit_sha256")}}
+                  for n in bad if n not in expected_fail and n not in expected_pass]
+    return {"usable": not problems, "problems": problems, "exit_code": run["exit_code"], "load_ok": run["load_ok"],
+            "total": len(st), "failed_or_error": bad, "skipped": sorted(n for n, s in st.items() if s == "skipped"),
+            "nodeids_sha256": _sha(canonical(sorted(st))), "outcomes_sha256": _sha(canonical(sorted(st.items()))),
+            "additional_baseline_failures": additional, "additional_failure_count": len(additional),
+            "review_required": bool(additional)}
 
 
 def judge_full(run: dict, base: dict) -> dict:
@@ -350,9 +384,11 @@ def judge_full(run: dict, base: dict) -> dict:
     bad = sorted(n for n, s in st.items() if s in ("failed", "error"))
     skipped = sorted(n for n, s in st.items() if s == "skipped")
     same_set = _sha(canonical(sorted(st))) == base["nodeids_sha256"]
-    ok = run["load_ok"] and run["exit_code"] == 0 and not bad and same_set and set(skipped) <= set(base["skipped"])
+    fixed = all(st.get(n) == "passed" for n in base["failed_or_error"])          # 예상·추가 실패 모두 passed
+    ok = run["load_ok"] and run["exit_code"] == 0 and not bad and same_set and fixed \
+        and set(skipped) <= set(base["skipped"])
     return {"exit_code": run["exit_code"], "load_ok": run["load_ok"], "total": len(st), "failed_or_error": bad,
-            "skipped": skipped, "same_test_set": same_set, "ok": ok}
+            "skipped": skipped, "same_test_set": same_set, "baseline_failures_passed": fixed, "ok": ok}
 
 
 # ---------- 격리 복사본 ----------
@@ -481,36 +517,39 @@ def _prepare_body(plan, case, app_dir, o, c, result, spec, spec_sha, result_sha,
     rep["defect_tests"] = d
     if d["ok"] and c["full_regression"]:
         rep["full_regression_baseline"] = full_baseline(run_tests(src, o / "runs" / "prepare-full", [FULL_FILE]),
-                                                        targets["expected_fail"])
+                                                        targets["expected_fail"], targets["expected_pass"])
     rep["timing_ms"]["defect_tests"] = round((time.perf_counter() - t1) * 1000)
     if not d["ok"]:
         return done("stopped", EXIT_DEFECT, stop_reason="defect_not_reproduced")
     if c["full_regression"] and not rep["full_regression_baseline"]["usable"]:
-        return done("stopped", EXIT_DEFECT, stop_reason="full_regression_unavailable")
+        return done("stopped", EXIT_DEFECT, stop_reason="full_regression_unavailable",
+                    stop_detail=",".join(rep["full_regression_baseline"]["problems"]))
 
     patch = build_patch(spec, result, src)                              # 결함 정의를 넘기지 않는다
     _need(tree(src) == defect_tree, "copy_changed_during_prepare", EXIT_ISOLATION)
     scope = {"targets": {n: "passed" for n in nodes}, "ai_retest_nodeids": retest,
              "full_regression": c["full_regression"],
              "full_regression_baseline": ({k: rep["full_regression_baseline"][k] for k in
-                                           ("total", "failed_or_error", "skipped", "nodeids_sha256")}
+                                           ("total", "failed_or_error", "skipped", "nodeids_sha256", "outcomes_sha256",
+                                           "additional_baseline_failures", "additional_failure_count",
+                                           "review_required")}
                                           if c["full_regression"] else None)}
-    ack = required_ack(result)
-    material = approval_material(plan, case, spec_sha, result_sha, patch, defect_tree, scope, ack)
+    ack, base_ack = required_ack(result), required_baseline_ack(scope)
+    material = approval_material(plan, case, spec_sha, result_sha, patch, defect_tree, scope, ack, base_ack)
     sha = _sha(canonical(material))
     T.write_new(o / "prepare" / "patch.diff", patch["diff"].encode("utf-8"))
     T.write_new(o / "prepare" / "approval.json", T.dump({"approval_sha256": sha, "material": material}))
     _need(app_hashes(app_dir) == originals, "original_changed", EXIT_ISOLATION)
     return done("prepared", EXIT_OK, approval_sha256=sha, patch={k: patch[k] for k in
               ("file", "side", "line_start", "line_end", "changed_lines", "before_sha256", "after_sha256",
-               "proposals")}, test_scope=scope, required_review_ack=ack, patch_author=spec["author"],
+               "proposals")}, test_scope=scope, required_review_ack=ack, required_baseline_ack=base_ack, patch_author=spec["author"],
                 original_app_unchanged=True)
 
 
 # ---------- apply ----------
 
 def cmd_apply(plan: dict, case: str, approve: str | None, ack: list[str] | None, app_dir: Path = I.APP_DIR,
-              out=print) -> int:
+              out=print, baseline_ack: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     o = case_out(plan, case)
     _need(bool(approve), "approval_required", EXIT_APPROVAL)
@@ -529,8 +568,9 @@ def cmd_apply(plan: dict, case: str, approve: str | None, ack: list[str] | None,
     originals = app_hashes(app_dir)
     _need(originals == prep["original_app_sha256"], "original_changed", EXIT_ISOLATION)
     patch = build_patch(spec, result, src)
-    ack_need = required_ack(result)
-    material = approval_material(plan, case, spec_sha, result_sha, patch, defect_tree, prep["test_scope"], ack_need)
+    ack_need, base_need = required_ack(result), required_baseline_ack(prep["test_scope"])
+    material = approval_material(plan, case, spec_sha, result_sha, patch, defect_tree, prep["test_scope"], ack_need,
+                                 base_need)
     sha = _sha(canonical(material))
     _need(hmac.compare_digest(sha, prep["approval_sha256"]), "approval_material_changed", EXIT_APPROVAL)
     _need(hmac.compare_digest(sha, approve.strip().lower()), "approval_sha256_mismatch", EXIT_APPROVAL)
@@ -538,10 +578,15 @@ def cmd_apply(plan: dict, case: str, approve: str | None, ack: list[str] | None,
     if ack_need:
         _need(bool(given), "review_ack_required", EXIT_APPROVAL)
     _need(given == ack_need, "review_ack_mismatch", EXIT_APPROVAL)
+    base_given = sorted(baseline_ack or [])                               # (M2.2) AI needs_review 확인과 별개
+    if base_need:
+        _need(bool(base_given), "baseline_ack_required", EXIT_APPROVAL)
+    _need(base_given == base_need, "baseline_ack_mismatch", EXIT_APPROVAL)
 
     try:                                                                 # 원자적 배타 생성: 사례당 1회
         with open(attempt, "xb") as f:
-            f.write(T.dump({"case": case, "approval_sha256": sha, "review_ack": given, "started_utc": _now(),
+            f.write(T.dump({"case": case, "approval_sha256": sha, "review_ack": given, "baseline_ack": base_given,
+                            "started_utc": _now(),
                             "notice": "적용 시도 기록 — 있으면 이 사례는 다시 적용하지 않는다."}))
     except FileExistsError:
         raise RepairError("already_attempted", EXIT_APPROVAL) from None
@@ -549,7 +594,7 @@ def cmd_apply(plan: dict, case: str, approve: str | None, ack: list[str] | None,
     target = src / patch["file"]
     defect_bytes = target.read_bytes()
     rep = {"schema_version": SCHEMA_VERSION, "generator": GENERATOR, "case": case, "approval_sha256": sha,
-           "review_ack": given, "api_calls": 0, "patch_author": spec["author"], "timing_ms": {},
+           "review_ack": given, "baseline_ack": base_given, "api_calls": 0, "patch_author": spec["author"], "timing_ms": {},
            "patch": {k: patch[k] for k in ("file", "side", "line_start", "line_end", "changed_lines",
                                            "before_sha256", "after_sha256", "proposals")}}
     verdict, reason = "failed", None
@@ -623,6 +668,7 @@ def cmd_summary(plan: dict, out=print) -> int:
                "src_cleaned": app and app.get("src_cleaned"), "original_app_unchanged": app and app.get("original_app_unchanged"),
                "patch": prep and prep.get("patch"), "patch_author": prep and prep.get("patch_author"),
                "approval_sha256": app and app.get("approval_sha256"), "review_ack": app and app.get("review_ack"),
+               "baseline_ack": app and app.get("baseline_ack"),
                "timing_ms": {"prepare": prep and prep.get("timing_ms"), "apply": app and app.get("timing_ms")},
                "api_calls": 0}
         if prep and prep.get("patch"):
@@ -656,6 +702,8 @@ def main(argv: list[str] | None = None) -> int:
             s.add_argument("--case", required=True)
     sub.choices["apply"].add_argument("--approve-sha256")
     sub.choices["apply"].add_argument("--ack-review", help="needs_review 사유 코드(쉼표 구분, 결과와 정확히 같아야 함)")
+    sub.choices["apply"].add_argument("--ack-baseline-failures",
+                                      help="결함 상태 전체 회귀의 추가 실패 nodeid(쉼표 구분, prepare 기록과 정확히 같아야 함)")
     args = ap.parse_args(argv)
     try:
         plan = load_plan(Path(args.plan))
@@ -663,7 +711,9 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_prepare(plan, args.case)
         if args.cmd == "apply":
             ack = [x.strip() for x in args.ack_review.split(",") if x.strip()] if args.ack_review else None
-            return cmd_apply(plan, args.case, args.approve_sha256, ack)
+            base = [x.strip() for x in args.ack_baseline_failures.split(",") if x.strip()] \
+                if args.ack_baseline_failures else None
+            return cmd_apply(plan, args.case, args.approve_sha256, ack, baseline_ack=base)
         return cmd_summary(plan)
     except RepairError as exc:
         print(f"ai.repair: error {exc.code}" + (f": {exc.detail}" if exc.detail else ""), file=sys.stderr)
