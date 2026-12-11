@@ -4,7 +4,7 @@
     python -m ai.repair apply   --plan <plan.json> --case D1 --approve-sha256 <SHA> [--ack-review <사유,...>]
     python -m ai.repair summary --plan <plan.json>                                             # 집계·사후 대조
 
-prepare: 허용 목록 격리 복사(ai.inject) → 결함 상태 재현(SHA 확인) → 결함 상태 테스트(예상 실패 확인, 전체 회귀
+prepare: 허용 목록 격리 복사(ai.inject + 읽기 전용 의존 파일 templates/index.html) → 결함 상태 재현(SHA 확인) → 결함 상태 테스트(예상 실패 확인, 전체 회귀
          가능 여부) → 패치 명세 검증 → diff·승인 자료 기록. 패치는 적용하지 않는다.
 apply:   승인 조건 전부 재검증 → 시도 기록 배타 생성(사례당 1회) → 패치 적용 → 확정 범위 테스트 → 판정
          → 결함 상태로 복원·무결성 확인 → 성공한 경우에만 src/ 정리. 복원·무결성 실패면 복사본을 보존한다.
@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -51,6 +52,10 @@ FULL_FILE = "tests/test_api.py"
 APP_SIDE_FILES = ("main.py",)                     # application 제안이 고칠 수 있는 파일 (I.MUTABLE_FILES 안)
 TEST_SIDE_FILES = ("tests/test_api.py",)
 MAX_CHANGED_LINES = 10
+# (M2.1) 전체 회귀에만 필요한 읽기 전용 의존 파일. 패치 대상(I.MUTABLE_FILES)이 아니고 I.COPY_FILES 도 바꾸지 않는다.
+# '읽기 전용'은 운영체제 쓰기 방지가 아니라 패치 대상 제외 + 원본·복사본 SHA 일치 + 복사본 전체 무결성 검사다.
+DEPENDENCY_FILES = ("templates/index.html",)
+COPY_SET = (*I.COPY_FILES, *DEPENDENCY_FILES)
 MAX_JSON_BYTES = 1024 * 1024
 PLAN_KEYS = {"experiment", "description", "out_dir", "cases"}
 CASE_KEYS = {"defect", "result", "result_sha256", "patch", "full_regression"}
@@ -352,6 +357,36 @@ def judge_full(run: dict, base: dict) -> dict:
 
 # ---------- 격리 복사본 ----------
 
+def read_dependency(app_dir: Path, rel: str) -> bytes:
+    """읽기 전용 의존 파일: 허용 목록만, 모든 경로 단계가 링크·정션이 아니고 일반 파일·크기 제한 안일 때만."""
+    _need(rel in DEPENDENCY_FILES, "dependency_not_allowed", EXIT_ISOLATION, rel)
+    cur, st = Path(app_dir), None
+    _need(not I._is_link(cur), "dependency_is_link", EXIT_ISOLATION, rel)
+    for part in rel.split("/"):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            raise RepairError("dependency_missing", EXIT_ISOLATION, rel) from None
+        _need(not I._is_link(cur), "dependency_is_link", EXIT_ISOLATION, rel)
+    _need(st is not None and stat.S_ISREG(st.st_mode) and st.st_size <= I.MAX_FILE_BYTES, "dependency_not_regular",
+          EXIT_ISOLATION, rel)
+    return cur.read_bytes()
+
+
+def copy_dependencies(app_dir: Path, src: Path) -> dict[str, str]:
+    """의존 파일을 복사본에 새로 만들고 원본·복사본 SHA 일치를 확인한다."""
+    out = {}
+    for rel in DEPENDENCY_FILES:
+        data = read_dependency(app_dir, rel)
+        dst = src / rel
+        I.check_no_links(src, dst)
+        I.write_new(dst, data)
+        _need(_sha(dst.read_bytes()) == _sha(data), "dependency_copy_mismatch", EXIT_ISOLATION, rel)
+        out[rel] = _sha(data)
+    return out
+
+
 def tree(src: Path) -> dict[str, str]:
     """복사본 전체 검사: 링크·정션 없음, 파일 집합이 허용 목록과 정확히 같음(새 파일도 변경으로 본다), 파일별 SHA."""
     I.check_no_links(src, src)
@@ -362,12 +397,13 @@ def tree(src: Path) -> dict[str, str]:
             _need(not I._is_link(p), "copy_contains_link", EXIT_ISOLATION)
             if name in filenames:
                 found.add(p.relative_to(src).as_posix())
-    _need(found == set(I.COPY_FILES), "unexpected_file_set_in_copy", EXIT_ISOLATION)
-    return I.tree_hashes(src)
+    _need(found == set(COPY_SET), "unexpected_file_set_in_copy", EXIT_ISOLATION)
+    return {**I.tree_hashes(src), **{rel: _sha((src / rel).read_bytes()) for rel in DEPENDENCY_FILES}}
 
 
 def app_hashes(app_dir: Path) -> dict[str, str]:
-    return {rel: _sha(I.read_source(app_dir, rel)) for rel in I.COPY_FILES}
+    return {**{rel: _sha(I.read_source(app_dir, rel)) for rel in I.COPY_FILES},
+            **{rel: _sha(read_dependency(app_dir, rel)) for rel in DEPENDENCY_FILES}}
 
 
 def write_file(path: Path, data: bytes) -> None:
@@ -424,7 +460,7 @@ def cmd_prepare(plan: dict, case: str, app_dir: Path = I.APP_DIR, out=print) -> 
 def _prepare_body(plan, case, app_dir, o, c, result, spec, spec_sha, result_sha, defect, rep, originals, done) -> int:
     targets = defect["targets"]
     src = o / "src"
-    copied = I.make_copy(app_dir, src)
+    copied = {**I.make_copy(app_dir, src), **copy_dependencies(app_dir, src)}
     _need(copied == originals, "copy_mismatch", EXIT_ISOLATION)
     info = I.apply_mutation(src, defect["mutation"])
     defect_tree = tree(src)

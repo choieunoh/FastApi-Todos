@@ -44,6 +44,7 @@ def test_gamma():
 ORIG = ["        if tag.casefold() not in seen:  # 대소문자 무시", "            seen.add(tag.casefold())"]
 BAD = ["        if tag not in seen:  # 대소문자 무시", "            seen.add(tag)"]
 A, B, G = "tests/test_api.py::test_alpha", "tests/test_api.py::test_beta", "tests/test_api.py::test_gamma"
+HTML = "<!DOCTYPE html><p>합성 화면</p>\n"                                     # (M2.1) 읽기 전용 의존 파일
 REVIEW = ["code_evidence_quote_mismatch:F002", "evidence_partially_verified:F002"]
 
 
@@ -53,7 +54,8 @@ def sha(b: bytes) -> str:
 
 def fake_app(root: Path) -> Path:
     files = {"main.py": MAIN, "tests/test_api.py": TESTS, "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["."]\n',
-             "tests/conftest.py": "# 합성\n", "tests/server_logs.py": "x = 1\n", "db.py": "x = 1\n", "auth.py": "x = 1\n"}
+             "tests/conftest.py": "# 합성\n", "tests/server_logs.py": "x = 1\n", "db.py": "x = 1\n", "auth.py": "x = 1\n",
+             "templates/index.html": HTML}
     for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_bytes(text.encode("utf-8"))
@@ -142,7 +144,7 @@ class Env:
                            out=lambda *_: None)
 
 
-def make_runner(monkeypatch, status=None, exc=None, write_extra=False, sleep=0.0, full_extra=None):
+def make_runner(monkeypatch, status=None, exc=None, write_extra=False, sleep=0.0, full_extra=None, touch=None):
     """복사본 main.py 내용으로 결과를 정하는 가짜 실행기. status 로 대상별 결과를 덮어쓸 수 있다."""
     calls = []
 
@@ -154,6 +156,8 @@ def make_runner(monkeypatch, status=None, exc=None, write_extra=False, sleep=0.0
             raise exc
         if write_extra and run_dir.name.startswith("apply"):
             (src / "stray.txt").write_text("x")
+        if touch and run_dir.name == touch[0]:                                    # (M2.1) 테스트 중 의존 파일 변경·삭제
+            touch[1](src / "templates/index.html")
         fixed = "tag.casefold() not in seen" in (src / "main.py").read_text(encoding="utf-8")
         st = {A: "passed" if fixed else "failed", B: "passed", G: "passed"}
         if full_extra and args == [R.FULL_FILE]:
@@ -573,3 +577,120 @@ def test_cli_error_has_code_only(tmp_path, capsys):
 def test_module_has_no_provider_or_network_imports():
     src = Path(R.__file__).read_text(encoding="utf-8")
     assert "providers" not in src and "urllib" not in src and "socket" not in src and "shell=True" not in src
+
+
+# ---------- (M2.1) 읽기 전용 의존 파일 templates/index.html ----------
+
+H = "templates/index.html"
+
+
+def test_dependency_is_copied_with_matching_sha_and_in_approval(tmp_path, monkeypatch):
+    make_runner(monkeypatch)
+    env = Env(tmp_path)
+    assert env.prepare() == R.EXIT_OK
+    p = env.report()
+    hsha = sha(HTML.encode("utf-8"))
+    assert sha((env.out / "src" / H).read_bytes()) == hsha and p["original_app_sha256"][H] == hsha
+    assert p["defect_state"]["tree_sha256"][H] == hsha and p["defect_state"]["other_files_unchanged"]
+    mat = json.loads((env.out / "prepare/approval.json").read_text(encoding="utf-8"))["material"]
+    assert mat["defect_tree_sha256"][H] == hsha                                       # 승인 SHA 원료에 포함
+    assert H not in I.COPY_FILES and H not in I.MUTABLE_FILES and R.COPY_SET[-1] == H  # ai.inject 목록은 그대로
+    assert env.apply() == R.EXIT_OK and env.report("apply")["src_cleaned"]
+
+
+def test_missing_dependency_stops_without_output(tmp_path, monkeypatch):
+    calls = make_runner(monkeypatch)
+    env = Env(tmp_path)
+    (env.app / H).unlink()
+    with pytest.raises(R.RepairError, match="dependency_missing"):
+        env.prepare()
+    assert not env.out.exists() and calls == []
+    assert R.main(["prepare", "--plan", str(tmp_path / "nope.json"), "--case", "D1"]) == R.EXIT_INPUT
+
+
+def test_dependency_cannot_be_patch_target(tmp_path, monkeypatch):
+    make_runner(monkeypatch)
+    env = Env(tmp_path, spec=spec_doc(file=H, line_start=1, line_end=1, old=[HTML.rstrip("\n")], new=["<p>x</p>"]))
+    assert env.prepare() == R.EXIT_PATCH and env.report()["stop_reason"] == "edit_file_not_allowed"
+
+
+def test_dependency_change_after_prepare_blocks_apply(tmp_path, monkeypatch):
+    make_runner(monkeypatch)
+    for where, code in (("copy", "copy_changed_since_prepare"), ("app", "original_changed"),
+                        ("copy_delete", "unexpected_file_set_in_copy")):
+        env = Env(tmp_path / where)
+        env.prepare()
+        if where == "copy":
+            (env.out / "src" / H).write_text("<p>바뀜</p>", encoding="utf-8")
+        elif where == "app":
+            (env.app / H).write_text("<p>바뀜</p>", encoding="utf-8")
+        else:
+            (env.out / "src" / H).unlink()
+        with pytest.raises(R.RepairError, match=code):
+            env.apply()
+        assert not (env.out / "attempt.json").exists()
+
+
+def test_dependency_change_during_prepare_tests_stops(tmp_path, monkeypatch):
+    make_runner(monkeypatch, touch=("prepare-full", lambda p: p.write_text("<p>x</p>", encoding="utf-8")))
+    env = Env(tmp_path)
+    assert env.prepare() == R.EXIT_ISOLATION
+    assert env.report()["stop_reason"] == "copy_changed_during_prepare"
+    assert not (env.out / "prepare/approval.json").exists()
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda p: p.write_text("<p>x</p>", encoding="utf-8"), "unexpected_file_change_during_tests"),
+    (lambda p: p.unlink(), "unexpected_file_set_in_copy"),
+])
+def test_dependency_change_during_apply_tests_keeps_copy(tmp_path, monkeypatch, change, reason):
+    make_runner(monkeypatch, touch=("apply-full", change))
+    env = Env(tmp_path)
+    env.prepare()
+    assert env.apply() == R.EXIT_RESTORE
+    a = env.report("apply")
+    assert a["status"] == "restore_failed" and a["failure_reason"] == reason and a["success"] is False
+    assert not a["restored_to_defect_state"] and not a["src_cleaned"] and (env.out / "src").is_dir()
+    assert a["original_app_unchanged"] and (env.app / H).read_text(encoding="utf-8") == HTML
+
+
+def test_read_dependency_rejects_escape_and_non_regular(tmp_path):
+    app = fake_app(tmp_path / "app")
+    for rel in ("../x", "templates/../main.py", "main.py", "tests/test_api.py"):
+        with pytest.raises(R.RepairError, match="dependency_not_allowed"):
+            R.read_dependency(app, rel)
+    (app / H).unlink()
+    (app / H).mkdir()
+    with pytest.raises(R.RepairError, match="dependency_not_regular"):
+        R.read_dependency(app, H)
+    big = fake_app(tmp_path / "big")
+    (big / H).write_bytes(b"x" * (I.MAX_FILE_BYTES + 1))
+    with pytest.raises(R.RepairError, match="dependency_not_regular"):
+        R.read_dependency(big, H)
+
+
+def _junction(link: Path, target: Path) -> None:
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    except (ImportError, OSError, AttributeError):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("junction/symlink not permitted here")
+
+
+def test_dependency_through_link_or_junction_is_rejected(tmp_path, monkeypatch):
+    make_runner(monkeypatch)
+    outside = tmp_path / "outside"
+    (outside).mkdir()
+    (outside / "index.html").write_text(HTML, encoding="utf-8")
+    env = Env(tmp_path)
+    (env.app / H).unlink()
+    (env.app / "templates").rmdir()
+    _junction(env.app / "templates", outside)
+    with pytest.raises(R.RepairError, match="dependency_is_link"):
+        R.read_dependency(env.app, H)
+    with pytest.raises(R.RepairError, match="dependency_is_link"):
+        env.prepare()
+    assert not env.out.exists()
