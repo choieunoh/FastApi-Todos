@@ -50,6 +50,8 @@ _DELIM_WORD = "UNTRUSTED_TEST_DATA"
 LINE_TRUNC_MARK = " …[line truncated]"
 _PEM_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 _PEM_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_TYPE_ALIAS = getattr(ast, "TypeAlias", None)          # `type X = ...` (Python 3.12+)
+CALLEE_REASONS = ("handler_callee", "model_validator_callee", "model_field_validator")
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,8 @@ class Limits:
     focus_radius: int = 10                        # 긴 범위에서 초점 줄 앞뒤로 남길 줄 수(최대)
     window_radius: int = 15                       # 함수 밖 프레임의 앞뒤 줄 수
     max_output_bytes: int = 2 * 1024 * 1024
+    max_model_depth: int = 2                      # 처리 함수 → 참조 모델(1) → 기반·필드 모델(2)까지만 (같은 파일)
+    max_indirect_per_route: int = 8               # 처리 함수 하나에서 모델을 거쳐 찾는 후보(모델·검증 함수) 수
 
 
 class ContextError(Exception):
@@ -196,6 +200,7 @@ class Source:
         self.scopes: list[Scope] = []
         self.funcs: dict[str, Scope] = {}
         self.classes: dict[str, Scope] = {}
+        self.aliases: dict[str, ast.AST] = {}                   # 모듈 수준 이름 = 값 (타입 별칭 등, 값은 실행하지 않는다)
         self.parse_error = False
         try:
             tree = ast.parse(text)
@@ -214,6 +219,12 @@ class Source:
                 for sub in node.body:
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         self.scopes.append(_scope(sub, "method", f"{node.name}.{sub.name}"))
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                self.aliases.setdefault(node.targets[0].id, node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                self.aliases.setdefault(node.target.id, node.value)
+            elif _TYPE_ALIAS is not None and isinstance(node, _TYPE_ALIAS):
+                self.aliases.setdefault(node.name.id, node.value)
 
     def innermost(self, line: int) -> Scope | None:
         hits = [s for s in self.scopes if s.start <= line <= s.end]
@@ -428,6 +439,94 @@ class Item:
     priority: int
     reason: str
     focus: list[int]
+    depth: int = 0                # 처리 함수에서 떨어진 단계 (모델을 거친 후보만)
+    rank: tuple = (0,)            # 같은 우선순위 안의 순서 (작을수록 먼저, 동률은 찾은 순서)
+
+
+def _is_trivial(scope: Scope) -> bool:
+    """본문이 문장 하나(return·식·pass)뿐인 함수 — 다른 함수를 감싸기만 하는 경우가 많아 P4 안에서 뒤로 보낸다."""
+    body = list(getattr(scope.node, "body", []))
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        body = body[1:]                                          # docstring 제외
+    return len(body) <= 1 and all(isinstance(s, (ast.Return, ast.Expr, ast.Pass)) for s in body)
+
+
+def _names_in(node: ast.AST) -> list[str]:
+    out: list[str] = []
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in out:
+            out.append(n.id)
+    return out
+
+
+def model_walk(src: Source, roots: list[tuple[Scope, int, list[int]]], lim: Limits
+               ) -> tuple[list[tuple[str, Scope, int, list[int]]], int, int]:
+    """처리 함수가 참조한 모델에서 시작해 같은 파일 안만 AST 로 따라간다(실행·import·다른 모듈 없음).
+    모델마다: 검증기 메서드가 부르는 함수, 필드 주석이 참조하는 함수(모듈 별칭은 1단계만 풀어 봄),
+    기반 클래스·필드 타입 모델(깊이 + 1, max_model_depth 까지). 이미 본 모델·함수는 다시 넣지 않는다(순환·중복 방지).
+    돌려주는 것: ([(reason, scope, depth, focus)], 후보 상한으로 버린 수, 깊이 상한으로 멈춘 모델 수)."""
+    out: list[tuple[str, Scope, int, list[int]]] = []
+    seen_cls: set[str] = set()
+    seen_fn: set[str] = set()
+    queue: list[tuple[Scope, int, list[int]]] = []
+    for k, d, foc in roots:
+        if k.name not in seen_cls:
+            seen_cls.add(k.name)
+            queue.append((k, d, foc))
+    capped = depth_stop = 0
+
+    def push(entry: tuple[str, Scope, int, list[int]]) -> None:
+        nonlocal capped
+        if len(out) >= lim.max_indirect_per_route:
+            capped += 1
+        else:
+            out.append(entry)
+
+    i = 0
+    while i < len(queue):
+        k, d, kfocus = queue[i]
+        i += 1
+        kfocus = list(kfocus)
+        fns: list[tuple[str, Scope]] = []
+        nexts: list[tuple[Scope, int]] = []
+        for b in getattr(k.node, "bases", []):
+            if isinstance(b, ast.Name) and b.id in src.classes:
+                nexts.append((src.classes[b.id], b.lineno))
+        for sub in k.node.body:
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    "validator" in ast.unparse(dec) for dec in sub.decorator_list):
+                for vn, vl in _called_names(sub):
+                    c = src.funcs.get(vn)
+                    if c is not None:
+                        kfocus.append(vl)
+                        fns.append(("model_validator_callee", c))
+            elif isinstance(sub, ast.AnnAssign):
+                for nm in _names_in(sub.annotation):
+                    targets = [nm]
+                    if nm not in src.funcs and nm not in src.classes and nm in src.aliases:
+                        targets = _names_in(src.aliases[nm])            # 별칭 한 단계만
+                    for t in targets:
+                        if t in src.funcs:
+                            kfocus.append(sub.lineno)
+                            fns.append(("model_field_validator", src.funcs[t]))
+                        elif t in src.classes and t != k.name:
+                            nexts.append((src.classes[t], sub.lineno))
+        push(("model_ref", k, d, sorted(set(kfocus), key=kfocus.index)))
+        for reason, c in fns:
+            if c.name not in seen_fn:
+                seen_fn.add(c.name)
+                push((reason, c, d + 1, []))
+        for nk, ln in nexts:
+            if nk.name in seen_cls:
+                continue
+            if d >= lim.max_model_depth:
+                depth_stop += 1
+                seen_cls.add(nk.name)
+                continue
+            seen_cls.add(nk.name)
+            queue.append((nk, d + 1, []))
+    return out, capped, depth_stop
 
 
 def _parse_nodeid(nodeid: str) -> tuple[str | None, list[str]]:
@@ -515,6 +614,9 @@ def failure_items(f: dict, idx: SourceIndex, lim: Limits) -> tuple[list[Item], l
                               [ln for _, _, ln in _client_calls(h.node)]))
         # P3·P4 — 라우트
         unmatched: list[str] = []
+        handled: set[tuple[str, str]] = set()
+        reach: dict[tuple[str, str], set[str]] = {}                  # 같은 파일 함수 → 그 함수에 닿은 처리 함수들
+        indirect_capped = indirect_depth_stop = 0
         for method, segs, _ln in calls:
             hits = match_routes(method, segs, idx.routes)
             if not hits:
@@ -525,28 +627,32 @@ def failure_items(f: dict, idx: SourceIndex, lim: Limits) -> tuple[list[Item], l
                 tag = {"method": r.method, "path": r.template}
                 if tag not in routes_hit:
                     routes_hit.append(tag)
+                if (r.path, r.scope.name) in handled:
+                    continue                                          # 같은 처리 함수는 한 번만 탐색
+                handled.add((r.path, r.scope.name))
                 src = idx.files[r.path]
                 callee_focus: list[int] = []
                 for name, cl in _called_names(r.scope.node):
                     c = src.funcs.get(name)
                     if c is not None and c is not r.scope:
                         callee_focus.append(cl)
-                        items.append(Item(r.path, c, c.start, c.end, 4, "handler_callee", []))
+                        reach.setdefault((r.path, c.name), set()).add(r.scope.name)
+                        items.append(Item(r.path, c, c.start, c.end, 4, "handler_callee", [], 1))
+                roots: list[tuple[Scope, int, list[int]]] = []
                 for name, cl in _loaded_names(r.scope.node):
                     k = src.classes.get(name)
                     if k is None:
                         continue
                     callee_focus.append(cl)
-                    kfocus: list[int] = []
-                    for sub in k.node.body:
-                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-                                "validator" in ast.unparse(d) for d in sub.decorator_list):
-                            for vn, vl in _called_names(sub):
-                                c = src.funcs.get(vn)
-                                if c is not None:
-                                    kfocus.append(vl)
-                                    items.append(Item(r.path, c, c.start, c.end, 4, "model_validator_callee", []))
-                    items.append(Item(r.path, k, k.start, k.end, 4, "model_ref", kfocus))
+                    if all(k is not x for x, _, _ in roots):
+                        roots.append((k, 1, []))
+                found, capped, depth_stop = model_walk(src, roots, lim)
+                for reason, sc, depth, foc in found:
+                    if reason != "model_ref":
+                        reach.setdefault((r.path, sc.name), set()).add(r.scope.name)
+                    items.append(Item(r.path, sc, sc.start, sc.end, 4, reason, foc, depth))
+                indirect_capped += capped
+                indirect_depth_stop += depth_stop
                 items.append(Item(r.path, r.scope, r.scope.start, r.scope.end, 3,
                                   f"route_handler:{r.method} {r.template}", callee_focus))
         notes += [f"route_unmatched:{t}" for t in unmatched[:MAX_UNMATCHED_NOTES]]
@@ -554,6 +660,21 @@ def failure_items(f: dict, idx: SourceIndex, lim: Limits) -> tuple[list[Item], l
             notes.append(f"route_unmatched_more:{len(unmatched) - MAX_UNMATCHED_NOTES}")
         if unresolved:
             notes.append(f"call_path_unresolved:{unresolved}")
+        if indirect_capped:
+            notes.append(f"indirect_candidates_capped:{indirect_capped}")
+        if indirect_depth_stop:
+            notes.append(f"model_depth_limited:{indirect_depth_stop}")
+        # P4 안의 순서: 0 의미 있는 같은 파일 함수(닿은 처리 함수가 많을수록·얕을수록 먼저) → 1 테스트 보조
+        # → 2 모델 → 3 문장 하나짜리 감싸기 함수. P1·P2·P3·P5 는 바꾸지 않는다. 동률은 찾은 순서(AST 순서).
+        for it in items:
+            if it.priority != 4 or it.scope is None:
+                continue
+            if it.reason in CALLEE_REASONS:
+                it.rank = (3,) if _is_trivial(it.scope) else (0, -len(reach.get((it.path, it.scope.name), ())), it.depth)
+            elif it.reason == "test_helper":
+                it.rank = (1,)
+            elif it.reason == "model_ref":
+                it.rank = (2, it.depth)
         # P5 — fixture (setup 단계 실패면 P2)
         args = [a.arg for a in getattr(test_scope.node, "args").args]
         for a in args:
@@ -578,9 +699,12 @@ class Cand:
     name: str
     owners: dict[str, dict] = field(default_factory=dict)       # failure_id → {priority, reasons, focus}
 
-    def add_owner(self, fid: str, prio: int, reason: str, focus: list[int]) -> None:
-        o = self.owners.setdefault(fid, {"priority": prio, "reasons": [], "focus": []})
-        o["priority"] = min(o["priority"], prio)
+    def add_owner(self, fid: str, prio: int, reason: str, focus: list[int], rank: tuple = (0,)) -> None:
+        o = self.owners.setdefault(fid, {"priority": prio, "rank": rank, "reasons": [], "focus": []})
+        if prio < o["priority"]:
+            o["priority"], o["rank"] = prio, rank
+        elif prio == o["priority"]:
+            o["rank"] = min(o["rank"], rank)
         if reason not in o["reasons"]:
             o["reasons"].append(reason)
         for ln in focus:
@@ -596,14 +720,14 @@ def _merge(cands: dict[str, list[Cand]], fid: str, it: Item) -> Cand:
     header = it.scope.header_end if it.scope else it.start
     for c in lst:
         if c.start <= it.start and it.end <= c.end:
-            c.add_owner(fid, it.priority, it.reason, it.focus)
+            c.add_owner(fid, it.priority, it.reason, it.focus, it.rank)
             return c
         if it.start <= c.start and c.end <= it.end:
             c.start, c.end, c.header_end, c.kind, c.name = it.start, it.end, header, kind, name
-            c.add_owner(fid, it.priority, it.reason, it.focus)
+            c.add_owner(fid, it.priority, it.reason, it.focus, it.rank)
             return c
     c = Cand(it.path, it.start, it.end, header, kind, name)
-    c.add_owner(fid, it.priority, it.reason, it.focus)
+    c.add_owner(fid, it.priority, it.reason, it.focus, it.rank)
     lst.append(c)
     return c
 
@@ -752,7 +876,7 @@ def extract(doc: dict, base_raw: bytes, root: Path, lim: Limits | None = None) -
                 seen.append(c)
         order[f["id"]] = seen
     for fid in fids:                                          # 합쳐진 뒤 실패별 우선순위로 다시 정렬
-        order[fid].sort(key=lambda c: c.owners[fid]["priority"])
+        order[fid].sort(key=lambda c: (c.owners[fid]["priority"], c.owners[fid]["rank"]))   # 안정 정렬: 동률은 찾은 순서
 
     snippets: list[dict] = []
     built: dict[int, dict | None] = {}
@@ -765,7 +889,8 @@ def extract(doc: dict, base_raw: bytes, root: Path, lim: Limits | None = None) -
                 o = c.owners[fid]
                 if o["priority"] != p:
                     continue
-                miss = {"path": c.path, "scope_range": [c.start, c.end], "priority": p, "reasons": o["reasons"]}
+                miss = {"path": c.path, "scope_range": [c.start, c.end], "priority": p, "rank": list(o["rank"]),
+                        "reasons": o["reasons"]}
                 if len(pf["refs"]) >= lim.max_snippets_per_failure:
                     pf["omitted"].append({**miss, "reason": "limit_failure_snippets"})
                     continue

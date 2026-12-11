@@ -612,3 +612,225 @@ def test_setup_fixture_keeps_4kb_cap(tmp_path):
 def test_local_only_fields_listed(tmp_path):
     out, _ = run(tmp_path, [fail("F001", "tests/test_items.py::test_update")])
     assert {"source", "test_index"} <= set(out["code_context"]["local_only"])
+
+
+# ---------- M3.5 간접 호출 탐색·P4 순서 (일반화된 합성 소스, 실제 앱 이름 없음) ----------
+
+INDIRECT_MAIN = '''\
+from typing import Annotated
+from fastapi import FastAPI
+from pydantic import AfterValidator, BaseModel, field_validator
+
+app = FastAPI()
+
+
+def norm_codes(codes):
+    out = []
+    for c in codes:
+        c = c.strip()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def check_size(n):
+    if n < 0:
+        raise ValueError("size")
+    return n
+
+
+def settle(record, flag):
+    if flag:
+        record["state"] = "closed"
+    else:
+        record["state"] = "open"
+    return record
+
+
+def read_all():
+    return []
+
+
+def write_all(rows):
+    return None
+
+
+def stamp():
+    return 0
+
+
+Codes = Annotated[list[str], AfterValidator(norm_codes)]
+
+
+class Part(BaseModel):
+    size: Annotated[int, AfterValidator(check_size)] = 0
+
+
+class Base(BaseModel):
+    name: str = ""
+    codes: Codes = []
+
+
+class Order(Base):
+    parts: list[Part] = []
+
+
+class Node(BaseModel):
+    children: list["Node"] = []
+    peer: "Peer | None" = None
+    other: list[Peer] = []
+
+
+class Peer(BaseModel):
+    back: list[Node] = []
+
+
+@app.post("/orders")
+def create_order(body: Order):
+    rows = read_all()
+    stamp()
+    row = settle(body.model_dump(), False)
+    write_all(rows + [row])
+    return row
+
+
+@app.put("/orders/{oid}")
+def update_order(oid: int, body: Order):
+    rows = read_all()
+    row = settle(body.model_dump(), True)
+    write_all(rows)
+    return row
+
+
+@app.post("/nodes")
+def create_node(body: Node):
+    return body
+'''
+
+INDIRECT_TESTS = '''\
+def add(client, name):
+    return client.post("/orders", json={"name": name})
+
+
+def fetch(client):
+    return client.post("/orders", json={})
+
+
+def test_codes(client):
+    r = add(client, "a")
+    r = client.put("/orders/1", json={"codes": ["X", "X"]})
+    fetch(client)
+    assert r.json()["codes"] == ["X"]
+
+
+def test_nodes(client):
+    r = client.post("/nodes", json={})
+    assert r.status_code == 200
+'''
+
+
+def run_indirect(tmp_path, failures, lim=None, main=INDIRECT_MAIN):
+    return run(tmp_path, failures, lim, tests=INDIRECT_TESTS, main=main)
+
+
+def ref_rows(out, fid):
+    pf = next(p for p in out["code_context"]["failures"] if p["failure_id"] == fid)
+    by = {sn["id"]: sn for sn in out["code_context"]["snippets"]}
+    return pf, [(by[r["snippet"]]["name"], r["priority"], r["reasons"]) for r in pf["refs"]]
+
+
+def test_field_alias_validator_and_base_model_are_found(tmp_path):
+    src = X.Source("main.py", INDIRECT_MAIN.encode())
+    roots = [(src.classes["Order"], 1, [])]
+    found, capped, depth_stop = X.model_walk(src, roots, X.Limits())
+    got = [(reason, sc.name, depth) for reason, sc, depth, _ in found]
+    assert ("model_ref", "Order", 1) in got and ("model_ref", "Base", 2) in got and ("model_ref", "Part", 2) in got
+    assert ("model_field_validator", "norm_codes", 3) in got                  # 별칭 Codes → AfterValidator(함수)
+    assert ("model_field_validator", "check_size", 3) in got                  # 주석 안 직접 참조
+    assert capped == 0 and depth_stop == 0
+    base_focus = next(foc for reason, sc, _, foc in found if sc.name == "Base")
+    assert ln(INDIRECT_MAIN, "codes: Codes") in base_focus                    # 모델 조각의 초점 = 그 필드 줄
+
+
+def test_cycles_and_duplicates_do_not_repeat(tmp_path):
+    src = X.Source("main.py", INDIRECT_MAIN.encode())
+    found, _, _ = X.model_walk(src, [(src.classes["Node"], 1, [])], X.Limits())
+    names_ = [sc.name for _, sc, _, _ in found]
+    assert names_ == ["Node", "Peer"] and len(set(names_)) == len(names_)    # 자기 참조·상호 참조에서 멈춘다
+
+
+def test_model_depth_and_candidate_caps(tmp_path):
+    src = X.Source("main.py", INDIRECT_MAIN.encode())
+    roots = [(src.classes["Order"], 1, [])]
+    found, _, depth_stop = X.model_walk(src, roots, X.Limits(max_model_depth=1))
+    assert {sc.name for r, sc, _, _ in found if r == "model_ref"} == {"Order"} and depth_stop == 2
+    found, capped, _ = X.model_walk(src, roots, X.Limits(max_indirect_per_route=2))
+    assert len(found) == 2 and capped > 0
+    out, _ = run_indirect(tmp_path / "a", [fail("F001", "tests/test_items.py::test_codes")],
+                          lim=X.Limits(max_indirect_per_route=1))
+    assert any(n.startswith("indirect_candidates_capped:") for n in out["code_context"]["failures"][0]["notes"])
+    out, _ = run_indirect(tmp_path / "b", [fail("F001", "tests/test_items.py::test_codes")],
+                          lim=X.Limits(max_model_depth=1))
+    assert any(n.startswith("model_depth_limited:") for n in out["code_context"]["failures"][0]["notes"])
+
+
+def test_p4_order_meaningful_callee_before_helpers_models_and_wrappers(tmp_path):
+    out, _ = run_indirect(tmp_path, [fail("F001", "tests/test_items.py::test_codes")])
+    pf, rows = ref_rows(out, "F001")
+    assert rows[0][1] == 1 and rows[0][0] == "test_codes"                     # P1 그대로
+    assert [r[1] for r in rows] == sorted(r[1] for r in rows)                 # 우선순위 순서 유지
+    p4 = [name for name, prio, _ in rows if prio == 4]
+    assert p4[0] == "settle"                                                  # 두 처리 함수가 함께 부르는 함수 먼저
+    assert set(p4) <= {"settle", "norm_codes", "check_size"}                  # 상한 6 안에는 의미 있는 함수만
+    assert all(o["reason"] == "limit_failure_snippets" and "rank" in o for o in pf["omitted"])
+    # 제외된 쪽에 테스트 보조·모델·한 문장 감싸기 함수가 남고, 그 순위가 기록된다
+    srcs = {"main.py": X.Source("main.py", INDIRECT_MAIN.encode()),
+            "tests/test_items.py": X.Source("tests/test_items.py", INDIRECT_TESTS.encode())}
+    om = {srcs[o["path"]].innermost(o["scope_range"][0]).name: (o["priority"], tuple(o["rank"]))
+          for o in pf["omitted"] if o["path"] in srcs}
+    assert all(om[n] == (4, (3,)) for n in ("read_all", "write_all", "stamp"))   # 한 문장 감싸기 함수
+    assert om["add"] == (4, (1,)) and om["fetch"] == (4, (1,))                     # 테스트 보조
+    assert om["Order"][1][0] == 2                                                   # 모델
+
+
+def test_ranking_is_deterministic(tmp_path):
+    a, _ = run_indirect(tmp_path / "a", [fail("F001", "tests/test_items.py::test_codes")])
+    b, _ = run_indirect(tmp_path / "b", [fail("F001", "tests/test_items.py::test_codes")])
+    assert X.serialize(a, X.Limits()) == X.serialize(b, X.Limits())
+
+
+def test_frames_and_setup_fixture_keep_priority_over_p4(tmp_path):
+    frame = ln(INDIRECT_MAIN, "return out")
+    trace = f"main.py:{frame}: in norm_codes\n"
+    out, _ = run_indirect(tmp_path, [fail("F001", "tests/test_items.py::test_codes", trace=trace),
+                                     fail("F002", "tests/test_items.py::test_codes", phase="setup")],
+                          lim=X.Limits(max_snippets_per_failure=3))
+    _, rows1 = ref_rows(out, "F001")
+    assert rows1[:2] == [("test_codes", 1, ["nodeid_test"]),
+                         ("norm_codes", 2, ["trace_frame", "model_field_validator"])]   # traceback 위치는 P2 유지
+    _, rows2 = ref_rows(out, "F002")
+    assert ("client", 2, ["fixture"]) in rows2                                # setup 실패 fixture 는 P2 유지
+
+
+def test_indirect_output_keeps_limits_schema_and_d_compat(tmp_path):
+    from ai import triage_code as D
+    out, _ = run_indirect(tmp_path, [fail("F001", "tests/test_items.py::test_codes"),
+                                     fail("F002", "tests/test_items.py::test_nodes")])
+    cc = out["code_context"]
+    lim = X.Limits()
+    assert (lim.max_snippets_per_failure, lim.max_lines_per_failure, lim.max_snippets_total, lim.max_lines_total,
+            lim.max_code_bytes_total, lim.max_snippet_lines, lim.max_snippet_bytes, lim.max_fixture_bytes) == \
+        (6, 300, 12, 600, 24 * 1024, 80, 4 * 1024, 1024)                      # 기존 상한 그대로
+    assert cc["limits"]["max_model_depth"] == 2 and cc["limits"]["max_indirect_per_route"] == 8
+    assert cc["totals"]["snippets"] <= 12 and cc["totals"]["code_lines"] <= 600 and cc["totals"]["code_bytes"] <= 24576
+    for pf in cc["failures"]:
+        assert len(pf["refs"]) <= 6 and pf["lines"] <= 300
+    for sn in cc["snippets"]:
+        assert sn["lines"] <= 80 and sn["bytes"] <= 4096
+    doc = json.loads(X.serialize(out, lim))
+    D.validate_input_d(doc)                                                   # 기존 D 입력 검사 통과
+    payload, *_ = D.build_payload_d(doc, D.Limits())
+    assert D.check_shape(payload, D.PAYLOAD_SHAPE) == []
+    sent = json.dumps(payload, ensure_ascii=False)
+    assert "rank" not in sent and "indirect_candidates_capped" not in sent   # 새 로컬 정보는 전송되지 않는다
+    assert all(D._safe_reason(r) == r for f in payload["failures"] for c in f["code"] for r in c["reasons"])
