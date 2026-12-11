@@ -312,3 +312,46 @@ def test_claude_default_transport_cannot_reach_network(monkeypatch, net_guard):
         P.AnthropicProvider("m-1", timeout=2).send(b"{}")
     assert ei.value.kind in ("network", "timeout") and net_guard, "guard must have intercepted the attempt"
     assert CLAUDE_KEY not in str(ei.value)
+
+
+# ---------- (Phase 6 M2) D 방식 Mock ----------
+
+def code_body() -> bytes:
+    code = {"ref": "F001.code1", "path": "tests/t.py", "side": "test", "scope_range": [1, 3],
+            "segments": [{"start": 1, "end": 3, "lines": ["def test_a():", "", "    assert 1 == 2"]}],
+            "omitted_line_ranges": [], "focus_lines": [3]}
+    data = {"failures": [{"failure_id": "F001", "nodeid": "tests/t.py::test_a",
+                          "events": [{"ref": "F001.event1", "message": "assert 1 == 2"}], "code": [code]}]}
+    user = f"head\n{P.DATA_BEGIN}\n{json.dumps(data)}\n{P.DATA_END}\n"
+    return P.build_chat_body("mock-model", "sys", user, 100)
+
+
+def test_mock_code_ok_is_deterministic_and_uses_focus_line(net_guard):
+    mp = P.MockCodeProvider()
+    r1, r2 = mp.send(code_body()), mp.send(code_body())
+    assert r1.text == r2.text and mp.calls == 2 and net_guard == [] and r1.usage.usage_source == P.USAGE_MOCK
+    a = json.loads(r1.text)["analyses"][0]
+    assert a["evidence"][1] == {"ref": "F001.code1", "line_start": 3, "line_end": 3, "quote": "assert 1 == 2"}
+    assert a["fix_proposals"][0]["side"] == "test" and a["retest"] == {
+        "scope": "failed_only", "nodeids": ["tests/t.py::test_a"], "rationale": a["retest"]["rationale"]}
+    assert P.MOCK_TAG in a["observed_failure"]
+
+
+def test_mock_code_scenarios_are_separate_from_c():
+    assert "forged_target" in P.MOCK_CODE_SCENARIOS and "forged_target" not in P.MOCK_SCENARIOS
+    with pytest.raises(P.ProviderError):
+        P.MockCodeProvider(scenario="bad_evidence")                 # C 전용 시나리오는 D Mock 에 없다
+    with pytest.raises(P.ProviderError):
+        P.MockCodeProvider(scenario="nope")
+
+
+@pytest.mark.parametrize("scenario,kind", [("timeout", "timeout"), ("auth_error", "auth"),
+                                           ("rate_limit", "rate_limit"), ("server_error", "server")])
+def test_mock_code_error_scenarios(scenario, kind):
+    with pytest.raises(P.ProviderError) as e:
+        P.MockCodeProvider(scenario=scenario).send(code_body())
+    assert e.value.kind == kind
+
+
+def test_mock_code_unparseable_body_gives_empty_analyses():
+    assert json.loads(P.MockCodeProvider().send(b"not json").text) == {"analyses": []}
