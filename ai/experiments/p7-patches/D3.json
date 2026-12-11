@@ -1,0 +1,22 @@
+{
+  "case": "D3",
+  "author": "Claude Code",
+  "basis": "M4 D3-D F001 fix_proposals[0] (target F001.code1, tests/test_api.py 707-708, test, other): \"반복마다 원본(첫 번째) 항목이 아니라 직전 반복에서 새로 생성된 미완료 항목(목록의 마지막 항목)을 current 로 선택해 완료 처리하도록 바꾼다. ... 기대 체인 값은 그대로 두고 단언은 약화하지 않는다.\" → 707행 todos_now()[0] 을 todos_now()[-1] 로 바꾼다. assert·기대값·테스트 범위는 바꾸지 않는다(승인 범위 707행만). 패치 작성자(Claude Code)는 결함 정의와 정답을 이미 알고 있다(비독립). 결함 정의의 original 로 역방향 mutation 을 하지 않았고, 원본과 바이트가 같아지더라도 이를 피하려는 변경을 하지 않았다.",
+  "proposals": [
+    {
+      "failure_id": "F001",
+      "index": 0
+    }
+  ],
+  "edit": {
+    "file": "tests/test_api.py",
+    "line_start": 707,
+    "line_end": 707,
+    "old": [
+      "        current = todos_now()[0]"
+    ],
+    "new": [
+      "        current = todos_now()[-1]"
+    ]
+  }
+}

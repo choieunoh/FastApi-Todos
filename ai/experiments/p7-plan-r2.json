@@ -1,0 +1,28 @@
+{
+  "experiment": "phase7-m3-repair",
+  "description": "M4 D 조건 실제 응답의 수정 제안을 Claude Code 가 패치 명세로 옮기고, 격리 복사본에서 결함 재현·대상·대조·AI 재테스트·tests/test_api.py 전체 회귀 기준선을 확인한다. prepare 는 패치를 적용하지 않는다.",
+  "out_dir": "test-results/phase7/m3-r2",
+  "cases": {
+    "D1": {
+      "defect": "ai/defects/D1.json",
+      "result": "test-results/phase6/m4/results/D1-D.json",
+      "result_sha256": "7dd0e320a325733967d64c835f7c38081fc5468cd0b148091e5291ab17727dc4",
+      "patch": "ai/experiments/p7-patches/D1.json",
+      "full_regression": true
+    },
+    "D2": {
+      "defect": "ai/defects/D2.json",
+      "result": "test-results/phase6/m4/results/D2-D.json",
+      "result_sha256": "d3e0503697c5034d98252717c8816a9c9f9ffb8e99903e3e68a754233391ef87",
+      "patch": "ai/experiments/p7-patches/D2.json",
+      "full_regression": true
+    },
+    "D3": {
+      "defect": "ai/defects/D3.json",
+      "result": "test-results/phase6/m4/results/D3-D.json",
+      "result_sha256": "6750e7867deb4dfcf9f0f2d992b268613a3a7ba5edf51bcf0f80bf5d0d5d7192",
+      "patch": "ai/experiments/p7-patches/D3.json",
+      "full_regression": true
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "case": "D1",
+  "author": "Claude Code",
+  "basis": "M4 D1-D F001 fix_proposals[0] (target F001.code5, main.py 110-112, application, modify_condition): \"중복 여부를 판단할 때 태그를 대소문자 무시 형태(예: casefold 또는 lower)로 바꾼 키로 seen 에 기록하고 비교하도록 고친다. 결과 목록에는 처음 등장한 원래 표기를 그대로 추가해 'Work' 가 유지되게 한다.\" → 110행 비교와 111행 기록에 casefold 키를 쓴다(사용자 결정: casefold). 112행 result.append(tag)는 원래 표기 유지라 그대로 둔다. 패치 작성자(Claude Code)는 결함 정의와 정답을 이미 알고 있다(비독립). 결함 정의의 original 로 역방향 mutation 을 하지 않았고, 원본과 바이트가 같아지더라도 이를 피하려는 변경을 하지 않았다.",
+  "proposals": [
+    {
+      "failure_id": "F001",
+      "index": 0
+    }
+  ],
+  "edit": {
+    "file": "main.py",
+    "line_start": 110,
+    "line_end": 111,
+    "old": [
+      "        if tag not in seen:           # 대소문자 무시 중복 제거, 처음 표기 유지",
+      "            seen.add(tag)"
+    ],
+    "new": [
+      "        if tag.casefold() not in seen:  # 대소문자 무시 중복 제거, 처음 표기 유지",
+      "            seen.add(tag.casefold())"
+    ]
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "case": "D2",
+  "author": "Claude Code",
+  "basis": "M4 D2-D F001 fix_proposals[0] 와 F002 fix_proposals[0] 통합 (둘 다 target code4, main.py 310-311, application, modify_condition): F001 \"`or not new.completed` 부분을 제거해, 완료에서 미완료로 바뀔 때 else 분기로 들어가 completed_at 이 None 이 되게 한다.\" / F002 \"`or not new.completed` 부분을 제거해, 완료에서 미완료로 바뀌는 항목의 completed_at 이 None 이 되게 한다.\" → 310행에서 ` or not new.completed` 만 지우고 괄호는 유지한다(사용자 결정). D2-D 는 needs_review=true(evidence_partially_verified:F002, code_evidence_quote_mismatch:F002)이며 apply 전에 사용자 검토·확인이 필요하다. 패치 작성자(Claude Code)는 결함 정의와 정답을 이미 알고 있다(비독립). 결함 정의의 original 로 역방향 mutation 을 하지 않았고, 원본과 바이트가 같아지더라도 이를 피하려는 변경을 하지 않았다.",
+  "proposals": [
+    {
+      "failure_id": "F001",
+      "index": 0
+    },
+    {
+      "failure_id": "F002",
+      "index": 0
+    }
+  ],
+  "edit": {
+    "file": "main.py",
+    "line_start": 310,
+    "line_end": 310,
+    "old": [
+      "    if old is not None and (old.completed == new.completed or not new.completed):"
+    ],
+    "new": [
+      "    if old is not None and (old.completed == new.completed):"
+    ]
+  }
+}
