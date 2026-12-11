@@ -1,0 +1,20 @@
+{
+  "experiment": "phase6-m4-cd",
+  "description": "같은 D 입력(M3.5 개선 문서)에서 C 조건은 code 를 빈 배열로, D 조건은 코드 문맥을 그대로 보낸다. 사례마다 단일 호출 1회.",
+  "provider": "anthropic",
+  "model": "claude-sonnet-5-5",
+  "anthropic_version": "2026-10-21",
+  "max_output_tokens": 8192,
+  "timeout_seconds": 300,
+  "prompt": "ai/prompts/triage-code.txt",
+  "out_dir": "test-results/phase6/m4",
+  "cases": {
+    "D1": {"d_input": "test-results/phase6/m35/D1/d/failure_context_d.json",
+           "defect": "ai/defects/D1.json", "m3_report": "test-results/phase6/m3/D1/report.json"},
+    "D2": {"d_input": "test-results/phase6/m35/D2/d/failure_context_d.json",
+           "defect": "ai/defects/D2.json", "m3_report": "test-results/phase6/m3/D2/report.json"},
+    "D3": {"d_input": "test-results/phase6/m35/D3/d/failure_context_d.json",
+           "defect": "ai/defects/D3.json", "m3_report": "test-results/phase6/m3/D3/report.json"}
+  },
+  "call_order": ["D1-C", "D1-D", "D2-D", "D2-C", "D3-C", "D3-D"]
+}
