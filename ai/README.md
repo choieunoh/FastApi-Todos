@@ -992,3 +992,89 @@ python -m ai.eval_cd compare --plan ai/experiments/m4-plan.json --rubric-sha256 
 - 평가는 AI 보조 채점안이며 독립적인 사람 평가가 아니다.
 - D 의 수정안은 실제로 적용·재테스트하지 않았다(Phase 7).
 - 근거 검증 통과는 인용이 실제 데이터에 있다는 뜻일 뿐, 원인 분석이 정확하다는 보장이 아니다.
+
+## 14. Phase 7 — Approval-Based Repair and Retest Loop
+Phase 6 M4 의 D 조건 실제 AI 응답(`fix_proposals`)을 근거로 Claude Code 가 후보 패치를 쓰고, 사용자가 diff·승인 SHA 를 확인한 뒤에만 격리 복사본에 적용해 재테스트하는 사용자 승인형 수정 루프를 만들고 D1~D3 에 실제로 적용했다(2026-12-11). 커밋: M2 `eb1224a`, M2.1 `1733b40`, M2.2 `0c63f13`(push 안 함). 결과 파일은 모두 `test-results/phase7/` (Git 제외)에 있다.
+
+### 14.1 M1 — 설계 (사용자 승인 기반 수정 루프)
+- **흐름**: prepare(격리 복사 → 결함 재현 → 결함 상태 테스트 → 패치 검증 → diff·승인 자료, 적용 없음) → 사용자 검토·승인 → apply(재검증 → 시도 기록 → 적용 → 재테스트 → 판정 → 결함 상태로 복원·무결성 확인 → 정리) → summary(집계·사후 대조).
+- **패치 작성 주체**: 사람 역할의 Claude Code 가 M4 D 응답의 수정 제안을 패치 명세(`ai/experiments/p7-patches/D1~D3.json`)로 옮긴다. 결함 정의의 `original` 을 쓰는 역방향 mutation 은 금지했고, 원본과 바이트가 같아지는 것은 허용하되 사후 관찰로만 기록한다. Claude Code 가 정답을 알고 있다는 비독립성은 한계로 유지한다(§14.7).
+- **사례별 결정**: D1 은 `casefold` 사용, D2 는 두 제안(F001·F002)을 한 패치로 합치고 `or not new.completed` 만 지우며 괄호는 유지, D3 는 승인된 테스트 줄 범위만 수정.
+- **안전 정책**: 사례당 적용 1회, 원본 프로젝트 직접 수정 금지, 승인된 파일·줄 범위 밖 수정 금지, 승인 SHA 불일치 시 중단, `needs_review` 미확인 상태에서 적용 금지, 테스트 삭제·skip/xfail 추가·assert 제거·기대값 약화 금지, 임의 명령·외부 네트워크·DB·Docker·Jenkins 없음, 자동 commit·push 없음.
+
+### 14.2 M2·M2.1·M2.2 — 구현 (`ai/repair.py`, `ai/tests/test_repair.py`)
+- **M2 (`eb1224a`)**: CLI `prepare`/`apply`/`summary`, 종료 코드 30~39.
+  - **패치 검증**(`build_patch`, 결함 정의를 받지 않는다): 참조한 제안이 있고 `target_verified`·`side_matches_file` 이 참이며, 수정 파일이 제안 대상과 같고, 수정 줄이 모든 참조 제안의 범위 안이고, 제안의 `file_sha256` 이 복사본 파일 SHA 와 같아야 한다. 수정 가능 파일은 `main.py`(application)·`tests/test_api.py`(test)뿐이고 side 와 파일이 맞아야 한다. `old` 줄 일치, no-op 금지, 최대 10줄, `ast.parse` 통과. 테스트 파일이면 AST 약화 검사(테스트 함수 집합·데코레이터·assert 다중집합·skip/xfail 수).
+  - **승인 SHA**: 계획 사례 정보·패치 명세 SHA·M4 응답 SHA·참조 제안·수정 내용·대상 파일 전후 SHA·결함 상태 복사본 전체 SHA·확정 테스트 범위·필요한 확인 목록을 정규화 JSON 으로 묶은 SHA-256 하나. apply 는 이 자료를 다시 만들어 prepare 값·사용자 입력과 비교한다(`hmac.compare_digest`).
+  - **apply**: 시도 기록 `attempt.json` 을 배타 생성(`xb`)한 뒤 적용한다(사례당 1회, 동시 실행도 1회만). 대상·대조·검증된 AI 재테스트 nodeid 와 `tests/test_api.py` 전체 회귀를 실행하고, 성공·실패와 관계없이 결함 상태 바이트로 되돌린 뒤 복사본·원본 무결성을 확인한다. 확인에 성공한 경우에만 `src/` 를 지우고, 실패하면 `restore_failed`(36)로 복사본을 보존한다. apply 는 결함 정의를 읽지 않는다.
+  - **테스트 실행**: Phase 6 `ai.inject` 의 고정 pytest 인자(`-p no:playwright -p no:cacheprovider -p ai.inject`, 소켓 차단)·허용 환경 변수만 쓴다.
+- **M2.1 (`1733b40`) — HTML 의존 파일**: 첫 prepare 전 점검에서 `tests/test_api.py` 의 `test_index_served` 와 칸반 계약 테스트(`js_todo_fields`)가 `templates/index.html` 을 읽는데 `ai.inject.COPY_FILES` 에 없어서 전체 회귀가 복사본에서 실패할 것을 확인했다. `ai.inject` 는 바꾸지 않고 `ai.repair` 의 `DEPENDENCY_FILES` 로 복사한다. 패치 대상이 아니며, 경로 단계별 링크·정션·경로 이탈·비정규 파일·1 MiB 초과·누락을 거부하고, 원본·복사본 SHA 일치와 복사본 전체 파일 집합·SHA 검사(승인 SHA 포함)에 들어간다. 정적 검토에서 다른 누락 의존 파일은 없었다.
+- **M2.2 (`0c63f13`) — 추가 기준선 실패**: 결함 상태 전체 회귀에서 기존 예상 실패가 모두 `failed`, 정상 대조가 모두 `passed`, `error` 0, 종료 코드 1, 대상 누락 없음일 때만 기준선을 쓰고, 그 밖의 `failed` 는 `additional_baseline_failures`(nodeid, 예외 이름, JUnit 경로·SHA — 메시지 본문은 저장하지 않음)로 기록한다. 추가 실패를 결함 때문이라고 자동 판정하지 않는다. 추가 실패 목록·전체 결과 SHA(`outcomes_sha256`)·`required_baseline_ack` 는 승인 SHA 에 들어가며, apply 는 `--ack-baseline-failures` 로 정확히 같은 목록을 요구한다(`--ack-review` 와 별개). 수정 후 판정(`judge_full`)은 완화하지 않고 `baseline_failures_passed`(예상·추가 실패 모두 `passed`)를 더했다.
+- **오프라인 회귀**: `python -m pytest ai/tests -p no:playwright -p no:cacheprovider` → M2 592 passed·5 skipped, M2.1 601 passed·5 skipped, **M2.2 614 passed·5 skipped**. `ai/tests/test_repair.py` 는 합성 앱·합성 결함·합성 M4 응답·가짜 실행기를 쓰고, 실제 pytest 하위 프로세스는 합성 앱으로만 3건 돌린다. skip 은 이 환경의 심볼릭 링크 권한 부족 때문이며 정션 경로는 실제로 검증했다.
+- **"읽기 전용"의 의미**: 운영체제 수준의 쓰기 차단이 아니다. 패치 대상 제외 정책과 SHA 기반 전후 무결성 검사로, 테스트가 파일을 바꾸면 막지는 못하지만 반드시 찾아내 실패 처리하고 복사본을 보존한다.
+
+### 14.3 최초 prepare 중단과 재실행
+- **최초 실행** (`ai/experiments/p7-plan.json`, 출력 `test-results/phase7/m3/`): D1 prepare 가 종료 코드 32, `full_regression_unavailable` 로 멈췄다(M2.1 적용 후, M2.2 적용 전). 결함 상태 전체 회귀 208개 중 206 passed·2 failed 로, 예상 실패 `test_a9_tags_case_insensitive_dedup_keeps_first` 외에 `test_a17_put_normalizes_values`(PUT 의 태그 정규화, `['Work', 'work']`)가 함께 실패했다. 당시 판정은 실패 목록이 예상 실패와 정확히 같아야 했다. D2·D3 는 실행하지 않았다.
+- **유지한 것**: 결함 정의(`ai/defects/D1.json` 의 `expected_fail`)는 Phase 6 에서 확정·커밋했고 M3·M4 기록이 이를 참조하므로 고치지 않았다. M4 AI 응답과 패치 명세도 그대로 두었다. 대신 판정 쪽을 M2.2 로 보완했다(추가 실패를 기록하고 사용자가 확인, 수정 후에는 모두 통과해야 함).
+- **보존**: 중단된 D1 결과 17개(`prepare/report.json` SHA `3b9e2299…`)와 기존 계획 파일을 지우거나 고치지 않았다. 같은 계획으로 다시 실행하면 `output_exists` 로 거부되므로, 출력 경로만 다른 `ai/experiments/p7-plan-r2.json`(출력 `test-results/phase7/m3-r2/`, SHA `afc306ca…`)을 새로 만들었다. 두 계획의 차이는 `out_dir` 하나다.
+
+### 14.4 최종 실험 결과 (`p7-plan-r2.json`, M3 prepare → M4 apply·summary)
+| 사례 | 수정 대상 | 전체 회귀 (결함 상태 → 수정 후, 각 208개) | 예상 실패 해결 | 추가 실패 해결 | apply 시간 |
+|---|---|---|---|---|---|
+| D1 | `main.py` 110–111 (application) | 206 passed / 2 failed → 208 passed | 1/1 | 1/1 | 19,003 ms |
+| D2 | `main.py` 310 (application) | 204 passed / 4 failed → 208 passed | 2/2 | 2/2 | 18,139 ms |
+| D3 | `tests/test_api.py` 707 (test) | 207 passed / 1 failed → 208 passed | 1/1 | — | 18,959 ms |
+
+- prepare 3/3 `prepared`, apply 3/3 `passed`(종료 코드 0). 사례별 apply 1회, 총 3회.
+- 예상 실패 4건, 추가 실패 3건, 전체 회귀 실패 7건 모두 해결. 누적 617/624 passed → 624/624 passed.
+- 수정 후 새 회귀 실패·errors·skip·xfail 모두 0, 테스트 집합 동일, `baseline_failures_passed` 3/3.
+- apply 시간 평균 18,700 ms, 합계 56,101 ms (prepare 총 시간 18,552 / 19,010 / 19,908 ms).
+- 결함 상태 복원·무결성 확인 3/3, `src/` 정리 3/3, 원본 앱 불변 3/3. 추가 AI API 호출 0회.
+- 실제 패치: D1 `if tag not in seen:` → `if tag.casefold() not in seen:`, `seen.add(tag)` → `seen.add(tag.casefold())` / D2 `(old.completed == new.completed or not new.completed)` → `(old.completed == new.completed)` / D3 `current = todos_now()[0]` → `current = todos_now()[-1]`.
+
+### 14.5 사용자 승인과 근거 검토
+| 사례 | 승인 SHA | AI 근거 확인 (`--ack-review`) | 추가 실패 확인 (`--ack-baseline-failures`) |
+|---|---|---|---|
+| D1 | `ad721284…` | 없음 | `test_a17_put_normalizes_values` |
+| D2 | `a942fbaf…` | `code_evidence_quote_mismatch:F002`, `evidence_partially_verified:F002` | `test_kanban_move_preserves_all_fields`, `test_recomplete_does_not_spawn_again` |
+| D3 | `426dcf05…` | 없음 | 없음 |
+
+- **추가 실패의 코드상 근거**: D1 의 `test_a17` 은 POST·PUT 이 함께 쓰는 `clean_tag_list` 를 거친다. D2 의 두 테스트는 PUT 으로 완료를 해제한 뒤 `completed_at is None` 을 확인하며, PUT 은 결함이 있는 `apply_completion` 을 거친다. 모두 결함 영향일 가능성이 높지만 자동 판정이 아니라 사용자가 확인해 받아들인 것이다.
+- **D2 근거 오류**: F002 의 코드 근거가 `apply_completion(...)` 호출 문장을 524행으로 인용했지만 실제는 530행이라 근거 일부가 검증되지 않았다(`needs_review=true`). 수정 대상 근거(310–311행)는 F001·F002 모두 검증되었고 패치는 310행 조건만 바꾼다.
+- **D2 retest 불일치**: F001 은 scope 가 `failed_only` 인데 rationale 은 같은 파일의 다른 테스트 확인을 말한다. 검증기(`scope_consistent`)는 nodeid 형태만 보아 잡지 못했다. 이번 검증은 전체 회귀를 실행하므로 넓은 확인이 실제로 포함됐다.
+- **D3 테스트 수정**: 조회 대상만 바꾸고 assert·기대값·테스트 범위는 그대로다. AST 약화 검사는 통과했지만 의미상 약화는 잡지 못하므로 사용자가 diff 를 직접 검토했다.
+
+### 14.6 사후 대조 (summary 에서만 결함 정의 사용)
+| 사례 | 수정 파일 일치 | 수정 side 일치 | 결함 줄과 겹침 | 원본과 바이트 일치 |
+|---|---|---|---|---|
+| D1 | 예 | 예 | 예 | 아니오 — 110행 주석 앞 공백(원본 정렬 공백 11칸, 패치 2칸) |
+| D2 | 예 | 예 | 예 | 아니오 — 남겨 둔 괄호 `(old.completed == new.completed)` (논리 동일) |
+| D3 | 예 | 예 | 예 | 예 |
+
+- 수정 파일·side·결함 줄 겹침 3/3, 원본 바이트 일치 1/3. 원본 바이트 일치는 성공 판정 조건이 아니며, 원본과 같아지도록 패치를 맞추지 않았다.
+
+### 14.7 재현 방법
+```powershell
+python -m ai.repair prepare --plan ai/experiments/p7-plan-r2.json --case D1          # 적용 없음, 승인 SHA·diff 출력
+python -m ai.repair apply   --plan ai/experiments/p7-plan-r2.json --case D1 `
+    --approve-sha256 <approval_sha256> [--ack-review <사유,...>] [--ack-baseline-failures <nodeid,...>]
+python -m ai.repair summary --plan ai/experiments/p7-plan-r2.json                    # 보고서 집계·사후 대조
+python -m pytest ai/tests -p no:playwright -p no:cacheprovider                       # 오프라인 테스트
+```
+- **전제**: Phase 6 M4 실제 AI 응답 `test-results/phase6/m4/results/D1-D.json`·`D2-D.json`·`D3-D.json`(Git 제외, SHA `7dd0e320…`·`d3e05036…`·`6750e786…`)이 있어야 한다. 계획 파일이 SHA 를 고정하므로 응답이 다르면 중단된다.
+- **출력 경로**: 기존 결과가 있으면 덮어쓰지 않고 `output_exists` 로 거부한다. 다시 실행하려면 기존 결과를 지우지 말고 출력 경로만 다른 새 계획 파일을 쓴다(§14.3).
+- **확인 옵션**: `--ack-review` 는 M4 응답의 `needs_review` 사유, `--ack-baseline-failures` 는 prepare 가 기록한 추가 실패 nodeid 이며, 둘 다 쉼표 구분·정확히 일치해야 한다.
+- **pytest 는 반드시 `-p no:playwright -p no:cacheprovider` 로 실행한다**(§13.7 사고 기록).
+- **결과 파일** (`test-results/phase7/`, Git 제외): `m3/D1/`(최초 중단 실행 17개), `m3-r2/<사례>/prepare/{report,approval}.json·patch.diff`, `m3-r2/<사례>/attempt.json`, `m3-r2/<사례>/apply/report.json`, `m3-r2/<사례>/runs/`(JUnit·로그), `m3-r2/summary.json`(4,953 B, SHA `9a6013501d28c9fa99011bb2476b26dd57d8670c757e4c29d9e214a797f98934`), `sha-baselines/`(apply 전후 SHA 기준 목록 3개).
+- **보존**: Phase 1~6 결과 328개와 최초 중단 실행 17개, 보관하는 prepare 결과 33개, apply 결과 30개, 총 408개 파일의 SHA 가 각 단계 전후로 일치했다. 정상 정리로 지운 `src/` 24개는 의도된 삭제다. Git 이 추적하는 결과 파일은 0개다.
+
+### 14.8 연구 한계
+- 합성 결함 3개, 사례당 1회 적용이다. 반복 실행으로 간헐 실패를 배제하지 않았고 통계적 결론이 아니다.
+- 패치 작성자인 Claude Code 가 결함 정의와 정답을 알고 있었다(비독립). 3/3 을 AI 수정 제안의 독립적인 성능으로 해석할 수 없다.
+- 완전 자율 수정이 아니라 AI 수정 제안을 근거로 Claude Code 가 후보 패치를 쓰고 사용자가 승인하는 수정·검증 루프의 실험이다.
+- 전체 회귀는 `tests/test_api.py` 208개로 제한된다. UI(Playwright)·PostgreSQL·인증 경로 테스트는 검증하지 않았다.
+- 추가 실패의 원인은 자동 판정하지 않는다(코드상 근거와 사용자 확인).
+- D2 응답의 근거 일부(524행/530행)는 검증되지 않은 채 남고, retest scope/rationale 불일치는 검증기가 잡지 못한다.
+- AST 검사는 의미상 테스트 약화를 완전히 탐지하지 못한다.
+- "읽기 전용" 의존 파일은 운영체제 수준 쓰기 차단이 아니라 정책·SHA 검사다.
+- 수정 루프를 Jenkins 파이프라인(§12)까지 통합해 실행하지는 않았다.
