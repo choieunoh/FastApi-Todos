@@ -1,0 +1,41 @@
+{
+  "id": "D3",
+  "summary": "월말 반복 체인 테스트가 다음 일정 대신 원래 항목을 다시 고르는 테스트 구현 결함(앱의 add_months·next_due_date 는 정상)",
+  "mutation": {
+    "file": "tests/test_api.py",
+    "original": "        current = todos_now()[-1]\n",
+    "replacement": "        current = todos_now()[0]\n"
+  },
+  "targets": {
+    "expected_fail": [
+      "tests/test_api.py::test_monthly_chain_keeps_clamped_day"
+    ],
+    "expected_pass": [
+      "tests/test_api.py::test_add_months_unit",
+      "tests/test_api.py::test_complete_spawns_next_due_date[monthly-2026-01-31-2026-02-28]"
+    ]
+  },
+  "expected_failures": {
+    "tests/test_api.py::test_monthly_chain_keeps_clamped_day": {
+      "status": "failed",
+      "phase": "call",
+      "exception_type": "AssertionError",
+      "message_contains": [
+        "2026-03-28"
+      ]
+    }
+  },
+  "ground_truth": {
+    "location": {
+      "file": "tests/test_api.py",
+      "function": "test_monthly_chain_keeps_clamped_day"
+    },
+    "category": "test_implementation",
+    "acceptable_categories": [
+      "test_implementation"
+    ],
+    "fix_side": "test",
+    "change_kind": "other",
+    "fix_direction": "반복문에서 방금 만들어진 다음 일정(목록의 마지막 항목)을 완료하도록 테스트의 항목 선택을 고친다. 애플리케이션 코드와 기대값 목록은 바꾸지 않는다."
+  }
+}

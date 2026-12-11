@@ -1,0 +1,40 @@
+{
+  "id": "D1",
+  "summary": "clean_tag_list 의 대소문자 무시 중복 제거가 대소문자 구분 비교로 바뀐 애플리케이션 결함",
+  "mutation": {
+    "file": "main.py",
+    "original": "        if tag.casefold() not in seen:           # 대소문자 무시 중복 제거, 처음 표기 유지\n            seen.add(tag.casefold())\n",
+    "replacement": "        if tag not in seen:           # 대소문자 무시 중복 제거, 처음 표기 유지\n            seen.add(tag)\n"
+  },
+  "targets": {
+    "expected_fail": [
+      "tests/test_api.py::test_a9_tags_case_insensitive_dedup_keeps_first"
+    ],
+    "expected_pass": [
+      "tests/test_api.py::test_a8_tags_trimmed_and_deduplicated"
+    ]
+  },
+  "expected_failures": {
+    "tests/test_api.py::test_a9_tags_case_insensitive_dedup_keeps_first": {
+      "status": "failed",
+      "phase": "call",
+      "exception_type": "AssertionError",
+      "message_contains": [
+        "'work'"
+      ]
+    }
+  },
+  "ground_truth": {
+    "location": {
+      "file": "main.py",
+      "function": "clean_tag_list"
+    },
+    "category": "application_bug",
+    "acceptable_categories": [
+      "application_bug"
+    ],
+    "fix_side": "application",
+    "change_kind": "modify_condition",
+    "fix_direction": "중복 판정과 seen 기록을 대소문자 무시 기준(casefold)으로 되돌려 처음 표기를 유지한다. 테스트 기대값은 명세(A9)대로 두고 바꾸지 않는다."
+  }
+}

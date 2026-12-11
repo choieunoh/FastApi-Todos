@@ -1,0 +1,50 @@
+{
+  "id": "D2",
+  "summary": "apply_completion 이 완료 해제 때 completed_at 을 비우지 않고 이전 값을 유지하는 애플리케이션 결함",
+  "mutation": {
+    "file": "main.py",
+    "original": "    if old is not None and old.completed == new.completed:\n",
+    "replacement": "    if old is not None and (old.completed == new.completed or not new.completed):\n"
+  },
+  "targets": {
+    "expected_fail": [
+      "tests/test_api.py::test_a15_uncomplete_clears_completed_at",
+      "tests/test_api.py::test_bulk_uncomplete_clears_completed_at"
+    ],
+    "expected_pass": [
+      "tests/test_api.py::test_a14_complete_sets_completed_at",
+      "tests/test_api.py::test_a16_title_edit_keeps_completed_at"
+    ]
+  },
+  "expected_failures": {
+    "tests/test_api.py::test_a15_uncomplete_clears_completed_at": {
+      "status": "failed",
+      "phase": "call",
+      "exception_type": "AssertionError",
+      "message_contains": [
+        "is None"
+      ]
+    },
+    "tests/test_api.py::test_bulk_uncomplete_clears_completed_at": {
+      "status": "failed",
+      "phase": "call",
+      "exception_type": "AssertionError",
+      "message_contains": [
+        "False"
+      ]
+    }
+  },
+  "ground_truth": {
+    "location": {
+      "file": "main.py",
+      "function": "apply_completion"
+    },
+    "category": "application_bug",
+    "acceptable_categories": [
+      "application_bug"
+    ],
+    "fix_side": "application",
+    "change_kind": "modify_condition",
+    "fix_direction": "완료 상태가 그대로일 때만 이전 completed_at 을 유지하고, 완료가 해제되면 None 으로 비우도록 조건을 되돌린다(§3 시각 규칙). 테스트는 바꾸지 않는다."
+  }
+}
