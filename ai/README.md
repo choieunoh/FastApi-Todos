@@ -870,3 +870,125 @@ Boolean 파라미터나 `AI_MODE=anthropic` 선택만으로는 실제 API 를 �
 - Mock 실험은 실제 AI 분석 정확도나 실제 서버 장애를 검증하지 않는다(`server_error` 는 모의 HTTP 500).
 - 표의 시간은 pytest 실행 시간이며 Jenkins 빌드 전체 시간이 아니다.
 - 시나리오마다 1회만 실행했다(반복 실험 아님).
+
+## 13. Phase 6 — 코드 문맥 기반 실패 분석과 C/D 비교 실험 (`ai/context.py`, `ai/triage_code.py`, `ai/inject.py`, `ai/eval_cd.py`, 2026-12-11)
+Phase 3 의 C 방식(실패 로그·trace 만 보냄)에 관련 소스 코드 조각을 더한 D 방식을 만들고, 합성 결함으로 두 방식을 같은 조건에서 비교했다. 커밋: M1 `a146714`, M2 `bca2e16`, M3 `ecee8b5`, M3.5 `f115af4`, M4 `5eb4e10`(push 안 함). 결과 파일은 모두 `test-results/phase6/` (Git 제외)에 있다.
+
+### 13.1 M1 — 코드 문맥 추출 (`ai/context.py`, D 문서 schema 1.1)
+- **입력·출력**: `ai.collect` 의 C 문서(schema 1.0)와 그 실행에 쓰인 소스 폴더를 읽기만 하고, C 문서 전체 + `code_context` 를 새 파일로 쓴다(덮어쓰기 금지, 소스 폴더 안·입력 파일 자리에는 쓰지 않음). 외부 호출·새 패키지 없음, 표준 라이브러리 `ast` 만 쓴다.
+- **찾는 순서(우선순위)**: P1 실패한 테스트 함수 → P2 trace 프레임을 감싼 함수(앱 → 테스트 보조, setup 실패면 fixture) → P3 테스트의 `client.<method>("경로")` 로 찾은 라우트 처리 함수 → P4 처리 함수가 부르는 같은 모듈 함수·참조 모델·모델 검증기가 부르는 함수·테스트 보조 함수 → P5 fixture. 상한에 걸려 빠진 후보는 `omitted` 에 우선순위·이유와 함께 남는다.
+- **상한(`Limits`)**: 조각당 80줄·4 KB(일반 실패의 P5 fixture 는 1 KB), 실패당 6조각·300줄, 전체 12조각·600줄·코드 24 KB, 한 줄 300자, 소스 파일 256 KB, 출력 2 MB. 긴 함수는 초점 줄 앞뒤 10줄만 남기고 나머지는 `omitted_line_ranges` 로 표시한다.
+- **파일 접근 제한**: 허용 목록(`main.py`, `db.py`, `auth.py`, `tests/*.py`)만 읽는다. `.env`·`pgpass`·`secret`·`credential`·`.pem`·`.key`·`alembic.ini`·`.json`·숨김 파일은 거부한다. 루트부터 대상까지 모든 경로 단계가 링크·정션이 아니고 대상이 일반 파일이며 소스 폴더 안일 때만 읽는다. 정답·결함 정의·데이터·설정 파일은 읽지 않는다.
+- **마스킹**: 조각 내용은 `ai/redact.py` 로 마스킹하고(마스킹 실패 줄은 `[REDACTION_FAILED]`), PEM 개인 키 블록·구분 표시(`<<<`, `UNTRUSTED_TEST_DATA`)를 무력화하며, 지시문 형태의 줄은 개수만 센다.
+- **로컬 전용 정보**: 파일 SHA·줄 수·크기·마스킹 통계, `source`, `test_index`, `limits`, `totals`, 실패별 `notes`·`routes`·`omitted` 상세는 로컬 검증용이며 전송하지 않는다(§13.2).
+- **실패별 코드 참조**: 조각마다 `ref`(예: `F001.code1`), 상대 경로, `side`(application/test), `scope_range`, `segments`(실제 제공 줄), `omitted_line_ranges`, 선정 이유가 붙는다. M1 시점 실측: 03 프로브 7조각·46줄·2,896 B, 05 프로브 9조각·43줄·2,390 B, 두 사례 모두 실패 위치 3/3 포함.
+- **한계**: 같은 파일 안의 정적 호출만 따라간다(동적 호출·다른 모듈·`include_router` 인증 의존성 문맥 없음). 조각이 관련 있다는 보장은 없고, 결함 줄이 상한 밖으로 밀려날 수 있다(M3 에서 실제로 발생, §13.4).
+
+### 13.2 M2 — 코드 기반 AI 분석 (`ai/triage_code.py`, 프롬프트 `triage-code-v1`)
+- **C/D 입력 구조**: C 는 실패별 이벤트(메시지·trace)·nodeid·산출물 개수만 보낸다. D 는 여기에 실패별 `code`(조각 배열)와 `code_context_omitted`(빠진 후보 개수)를 더한다.
+- **전송 허용 목록**: 전송 데이터는 필드를 하나씩 골라 새로 만들고, `PAYLOAD_SHAPE` 로 키·값 형태를 다시 검사한다. 입력에 새 필드가 생겨도 자동으로 전송되지 않는다. 입력의 `local_only` 표시는 참고만 하고 경계로 믿지 않는다.
+- **코드 근거 검증**: 그 실패의 code ref 이고, 줄 범위가 실제로 보낸 `segments` 안에 있으며(생략·조각 밖 줄 불가), 인용이 그 줄 범위 내용의 부분 문자열일 때만 `verified`.
+- **수정 대상 검증**: 대상 ref·줄 범위가 같은 규칙을 만족하면 `target_verified`. 경로·파일 SHA 는 로컬 메타데이터에서 붙이고 모델이 준 값은 버린다. side 불일치, application 쪽 기대값 변경, 명령 형태 문장, 검증 약화 의심은 검사 사유로 남긴다. `target_verified` 는 대상의 존재와 범위만 확인한 것이지 수정이 옳다는 뜻이 아니다.
+- **재테스트 검증**: nodeid 가 로컬 `test_index` 와 정확히 같으면 `verified`. 매개변수 nodeid 는 이번 실패 nodeid 와 정확히 같을 때만 verified. scope(`failed_only`/`related_file`/`db_free_regression`)와 nodeid 형태의 일관성을 검사한다. 어떤 제안도 실행하지 않는다.
+- **needs_review**: 근거·수정 대상·재테스트 검증 실패, 코드 근거 없는 `application_bug`, 코드 근거 없는 high confidence 가 있으면 `true`. 구조 오류(필드 누락·열거값·길이 초과)는 응답 전체를 거부한다(종료 코드 15). `needs_review=false` 여도 분석은 추정이며, 수정 적용·명령 실행에는 사람의 승인이 필요하다.
+- **기존 C 호환**: C 경로(`ai.triage`, `triage-v1`)와 프롬프트는 바꾸지 않았다. 요청 SHA 는 C 와 같은 정의에 `request_kind: "triage-code"` 를 더해 계산하므로 C 승인과 섞이지 않는다. M2 전후 기존 C 요청 SHA 4건·프롬프트 SHA 2개가 같았다.
+
+### 13.3 M3 — 합성 결함 실험 (`ai/inject.py`, `ai/defects/D1~D3.json`)
+| 사례 | 결함 | 정답 분류 / 수정 쪽 | 예상 실패 |
+|---|---|---|---|
+| D1 | `clean_tag_list` 의 대소문자 무시 중복 제거가 대소문자 구분 비교로 바뀜 | `application_bug` / application | 1 (`test_a9_tags_case_insensitive_dedup_keeps_first`) |
+| D2 | `apply_completion` 이 완료 해제 때 `completed_at` 을 비우지 않고 이전 값을 유지 | `application_bug` / application | 2 (`test_a15_uncomplete_clears_completed_at`, `test_bulk_uncomplete_clears_completed_at`) |
+| D3 | 월말 반복 체인 테스트가 다음 일정 대신 원래 항목을 다시 고름(앱은 정상) | `test_implementation` / test | 1 (`test_monthly_chain_keeps_clamped_day`) |
+
+- **격리 절차**: 허용 목록 파일만 `test-results/phase6/m3/<id>/` 로 복사 → 정상(Baseline) → 결함 1곳 주입(줄 수 같음, 새 주석·표식 금지) → 결함 상태 테스트 → C·D 문서 생성 → 복사본 복원 → 복원 테스트. 예상과 다르면 그 자리에서 멈춘다.
+- **결과(3개 사례 합계)**: 정상 9 passed → 결함 4 failed·5 passed → 복원 9 passed. 복원 뒤 모든 파일이 원본과 같고, 원본 앱(`fastapi-app/`)은 바뀌지 않았다.
+- **정답 분리**: C·D 문서의 공통 실패 정보가 같고, 정답 문자열·원래 코드·실험 경로 누출 0건(C·D 모두).
+- **테스트 실행 조건**: pytest 는 고정 인자(`-p no:playwright -p no:cacheprovider`)·허용 nodeid 만 쓰고, 환경 변수는 허용 목록만 넘기며(DB 접속 정보·API 키 제외), 테스트 프로세스 안에서 외부 소켓 연결을 막는다.
+- **하네스 수정 3건(승인 후)**: 플러그인 함수 이름이 pytest hook 으로 인식된 문제, Windows asyncio socketpair 차단 문제, 실행 폴더 이름(`mutated`)이 문서에 새던 문제. 중단된 시도는 `m3-aborted/` 에 보존했다.
+- **발견한 한계**: M1 추출기로는 결함 위치가 사례 1/3·실패 1/4 에만 들어갔다(D1·D2 결함 함수가 모델 검증기·간접 호출 뒤에 있음).
+
+### 13.4 M3.5 — 문맥 추출 개선 (`ai/context.py`)
+- **간접 탐색**: 처리 함수가 참조하는 모델의 기반 클래스·필드 검증기가 부르는 함수·필드 주석의 함수(한 단계 별칭 포함)·중첩 모델을 따라간다. 깊이 2(`max_model_depth`), 처리 함수당 후보 8개(`max_indirect_per_route`)로 제한한다.
+- **우선순위 개선**: P4 안에서 의미 있는 같은 파일 함수(더 많은 처리 함수에서 닿고 더 얕을수록 먼저) → 테스트 보조 → 모델 → 문장 하나짜리 감싸기 함수 순. 특정 결함 이름을 코드에 넣지 않았다.
+- **결과(M3 사례 재추출, 앱 pytest 없이)**: 결함 위치 포함 사례 1/3 → 3/3, 실패 1/4 → 4/4. 코드 조각 21 → 22, 코드 줄 124 → 200, 코드 바이트 6,923 → 11,113, D 문서 바이트 84,977 → 95,970. 기존 프로브 실패 위치 6/6 유지. M3.5 D 문서: D1 6조각·44줄·2,471 B, D2 10조각·97줄·5,360 B, D3 6조각·59줄·3,282 B.
+- **상한 유지**: §13.1 의 상한은 바꾸지 않았다.
+- **한계**: 같은 결함을 관찰한 뒤 개선했으므로 독립적인 일반화 검증이 아니다. 05 프로브 F002 에 관련성 낮은 모델 문맥이 들어가 P5 fixture 하나가 밀려났다.
+
+### 13.5 M4 — 실제 C/D 비교 실험 (`ai/eval_cd.py`, `ai/experiments/m4-plan.json`)
+**설계와 통제 조건**
+- 같은 M3.5 D 문서에서 두 요청을 만든다. M4-C 는 실패별 `code` 를 빈 배열로 하고 `code_context_omitted` 를 빼며 안내 문장 1개를 "이 비교 조건에서는 소스 코드 조각을 보내지 않았다"로 바꾼다. M4-D 는 코드 문맥을 그대로 보낸다. C/D 차이는 이 세 가지(코드 배열·생략 정보·안내 문장)이며, 나머지 공통 실패 정보와 요청 틀(모델·system·메시지 앞뒤)이 같은지 prepare 때 검사한다.
+- 두 조건 모두 `triage-code-v1` 프롬프트(`e79f3fd7…`), `claude-sonnet-5-5`, `anthropic-version 2026-10-21`, 최대 출력 8,192 토큰, timeout 300초, 단일 호출, 재시도 없음, 이전 응답 전달 없음.
+- **Phase 3 의 C 와 다르다**: Phase 3 의 C 는 `ai.triage`·`triage-v1` 프롬프트·collect 문서였다. M4-C 는 D 와 같은 프롬프트에서 코드만 비운 조건이다.
+- 호출 순서(고정): D1-C → D1-D → D2-D → D2-C → D3-C → D3-D.
+- 정답·결함 정의·원래/변경 코드 비교 정보는 요청에 넣지 않았다(prepare 의 정답 누출 검사, 원문·복호 텍스트 양쪽).
+
+**사전 확정 rubric** (`m4-rubric-v1`, 응답을 보기 전에 고정, SHA `604a05430937f41c6fe43720b3fac43321a4af2ce9077261655b9e6c1171b7bd`)
+- 실패마다 5개 항목, 각 0/1: 분류(자동 — 정답 허용 분류와 비교), 결함 함수·테스트 식별, 구체적 원인, 수정 방향, 수정 쪽(application/test) — 뒤 4개는 사람 판단 항목이며 문자열 일치로 판정하지 않는다.
+- 조건별 실패 4개 = 20점, 결함 평균 기준 15점(D2 는 한 결함에서 실패 2개). 무효 응답은 0점, 미전송은 미산출.
+- D 전용 지표(코드 근거 검증, 결함 줄 식별, 수정 대상 검증, 정답 수정 위치 일치, 재테스트 검증)는 공통 점수와 섞지 않는다.
+- rubric 은 D1~D3 결함 정의를 본 뒤, 응답을 받기 전에 작성했다.
+
+**실제 호출** — Anthropic API 6회(요청 6개 각 1회), 2026-12-11 사용자가 PowerShell 에서 직접 실행, 재시도·중복 0, 오류 0, 6개 모두 `completed`(`end_turn`), 캐시 생성·읽기 0.
+
+| 요청 | 요청 바이트 | 입력 토큰 | 출력 토큰 | API 왕복 ms | 전체 ms | 근거 검증 | needs_review |
+|---|---|---|---|---|---|---|---|
+| D1-C | 10,810 | 4,615 | 1,019 | 7,926 | 8,047 | 2/2 | 아니오 |
+| D1-D | 15,419 | 6,459 | 1,199 | 8,670 | 8,799 | 3/3 | 아니오 |
+| D2-D | 23,319 | 9,569 | 3,950 | 29,122 | 29,270 | 7/8 | **예** |
+| D2-C | 12,147 | 5,154 | 1,534 | 10,695 | 10,956 | 4/4 | 아니오 |
+| D3-C | 11,321 | 4,852 | 1,975 | 14,685 | 14,837 | 2/2 | 아니오 |
+| D3-D | 16,934 | 7,105 | 2,815 | 21,973 | 22,116 | 4/4 | 아니오 |
+
+**분석 결과와 평가** (AI 보조 평가 — 확정 rubric 으로 Claude 가 작성한 채점안이며 독립적인 사람 평가가 아니다. 사용자가 이 점수를 유지하기로 했다)
+| 조건 | 분류 일치 | 실패 기준 (20점) | 결함 평균 기준 (15점) |
+|---|---|---|---|
+| C | 0/4 | 1 / 20 | 1.0 / 15 |
+| D | 4/4 | 20 / 20 | 15.0 / 15 |
+
+- **C 의 판단 보류**: C 응답 4개는 모두 `insufficient_evidence`·`low` 로 판단을 보류했고, 잘못된 단정은 없었다. 결함 함수를 지목하거나 수정 방향을 제시하지 않아 해당 항목이 0 이다(보류에 대한 부분 점수는 rubric 에 없다). 빈 구조화 수정 제안 자체는 감점하지 않았다.
+- **D3-C**: 정답 메커니즘(이미 완료된 원래 항목을 다시 고름)을 두 가설 중 하나로 구체적으로 설명해 원인 항목만 1점이다. 위치·수정 쪽은 두 후보를 같은 무게로 두어 0점. 원인 항목을 0 으로 보면 C 는 0/20 이 된다.
+- **D**: 4개 실패 모두 정답 분류, 결함 함수·테스트(`clean_tag_list`, `apply_completion`, 테스트 707행), 정답과 같은 메커니즘·수정 방향·수정 쪽을 제시했다.
+- **D 전용 지표**: 코드 근거 검증 10/11, 실제 결함 줄 식별 4/4, 수정 대상 ref·범위 검증 4/4, 정답 수정 위치 일치 4/4, 재테스트 nodeid 검증 4/4. 수정안의 실제 적용·재테스트 성공은 측정하지 않았다(Phase 7).
+- **D2-D 줄 번호 오류**: F002 의 코드 근거 1개가 인용 문장은 보낸 조각에 있으나 실제 530행을 524행으로 적었다. 검증기가 `quote_mismatch` 로 잡아 `needs_review=true`(`evidence_partially_verified:F002`, `code_evidence_quote_mismatch:F002`)가 되었다. 결함 위치 판단과 무관하므로 공통 점수에서는 감점하지 않고 D 전용 근거 검증 지표에만 반영했다.
+- **재테스트 범위 불일치와 자동 검증의 한계**: D2-D F001 은 scope 가 `failed_only` 인데 rationale 은 "같은 파일의 다른 테스트도 확인"이라 적었다. 자동 검사(`scope_consistent`)는 scope 와 nodeid 형태만 보므로 `true` 였다. 공통 rubric 에 재테스트 항목이 없어 점수에는 반영하지 않고 채점안에 기록했다.
+
+### 13.6 효율성 비교 (C → D, 3개 요청 합계, Provider 실측)
+| 항목 | C | D | 증감 |
+|---|---|---|---|
+| 요청 바이트 | 34,278 | 55,672 | +62.4% |
+| 입력 토큰 | 14,621 | 23,133 | +58.2% |
+| 출력 토큰 | 4,528 | 7,964 | +75.9% |
+| 입력·출력 합산 | 19,149 | 31,097 | +62.4% |
+| API 왕복 시간 합계 | 33,306 ms | 59,765 ms | +79.4% |
+| 추정 비용 | $0.074522 | $0.125906 | +69.0% |
+
+- 추정 비용은 Phase 3 와 같은 비교용 가정 단가(입력 100만 토큰당 $2, 출력 100만 토큰당 $10)로 계산했다. **공식 청구 금액이 아니다.** 6회 합계 추정 비용은 $0.200428 이다. 캐시 사용량이 0 이라 캐시 단가는 적용하지 않았다.
+- 바이트 증가와 토큰 증가는 같지 않다(바이트당 입력 토큰: C 2.34, D 2.41). Provider 가 `total_tokens` 를 주지 않아 결과 파일에는 `null` 이며, 합산값은 보고용으로 입력·출력을 더한 것이다.
+
+### 13.7 재현과 안전성
+```powershell
+python -m ai.eval_cd rubric  --plan ai/experiments/m4-plan.json                 # rubric·채점 템플릿 고정 (새 파일만)
+python -m ai.eval_cd prepare --plan ai/experiments/m4-plan.json --all           # 6개 요청 검토 파일 (외부 호출 없음)
+# 실제 전송 (요청마다 별도 승인, 검토한 SHA 그대로, 순서대로)
+python -m ai.eval_cd send    --plan ai/experiments/m4-plan.json --label D1-C --approve-sha256 <request_sha256>
+python -m ai.eval_cd compare --plan ai/experiments/m4-plan.json --rubric-sha256 <rubric SHA> `
+    --grades <채점안> --price-input-per-1m 2 --price-output-per-1m 10 --price-source "<가정 단가 출처>"   # 외부 호출 없음
+```
+- **전송 승인·중복 방지**: send 는 rubric 고정 여부를 확인하고, 요청을 다시 만들어 승인 SHA 와 비교한 뒤(`hmac.compare_digest`), 순서·같은 라벨 시도·같은 SHA 시도를 막는다. API 키 존재를 확인한 다음 `attempts/<label>.json` 을 **먼저** 쓰고 1회만 전송한다. 자동 재시도는 없다. Provider 오류·응답 거부도 결과 파일로 남고 그 라벨은 다시 보낼 수 없다.
+- **API 키**: 환경 변수 `ANTHROPIC_API_KEY` 에서만 읽고, 출력·저장·로그 기록을 하지 않는다. 이번 실험은 사용자가 PowerShell 세션 환경 변수로 설정해 직접 실행했다. 결과·시도 파일 12개에서 키 형태 문자열은 0건이었다.
+- **파일 경로** (`test-results/phase6/m4/`, Git 제외): `requests/<label>/`(요청 본문·검토 파일), `attempts/<label>.json`, `results/<label>.json`(실제 응답 검증 결과), `eval/rubric.json`·`grades-template.json`·`grades-ai-assisted-v1.json`(SHA `2ad5ad4d…`), `compare/comparison.json`(SHA `c27808e1…`)·`comparison.md`(SHA `7a35b179…`).
+- **pytest 는 반드시 `-p no:playwright -p no:cacheprovider` 로 실행한다.** pytest-playwright 0.10.0 의 세션 픽스처 `delete_output_dir` 가 현재 폴더의 `--output`(기본 `test-results`)을 `shutil.rmtree` 로 지운다.
+  - **사고 기록(M2)**: M2 중 저장소 루트에서 `-p no:playwright` 없이 pytest 를 3회 실행해 루트 `test-results/` 가 지워졌고, M1 측정 결과 4개가 사라졌다(시각 대조로 판단, 재현은 하지 않음). 같은 코드·같은 C 입력으로 03/05 D 문서를 `test-results/phase6/recovered/` 에 재생성했고(원본 복구가 아니라 재생성, `REGENERATED.json` 에 기록), 조각·줄·바이트·실패별 범위가 원래 기록과 같고 Mock 요청 SHA 가 원본 문서로 만든 값과 같음을 확인했다. 보완 전 결과 2개는 파일 없이 기록만 남아 있다.
+- **기존 아티팩트 보존**: Phase 1~5 결과·M3(180개)·M3.5(27개)·두 매니페스트, M4 준비 결과 14개, 실제 호출 결과 12개, 평가 결과 3개, 총 328개 파일의 SHA 가 각 단계 전후로 일치했다. Git 이 추적하는 결과 파일은 0개다.
+- **최종 오프라인 회귀**: `python -m pytest ai/tests -p no:playwright -p no:cacheprovider` → **537 passed, 4 skipped**(M4 커밋 전, 네트워크 차단 유지). `ai/tests/test_eval_cd.py` 24개는 합성 소스·합성 결함·가짜 transport 만 쓴다.
+
+### 13.8 연구 한계
+- 합성 결함 3개, 실패 4개, 조건별 단일 반복이다. 차이는 관찰이며 통계적 결론이 아니다.
+- M3.5 추출기는 같은 결함을 관찰한 뒤 개선했다. 처음 보는 결함에 대한 일반화 검증이 아니다.
+- 같은 프롬프트(`triage-code-v1`)가 코드 근거를 요구하므로, C 가 판단을 보류하는 쪽으로 기울었을 수 있다.
+- C/D 요청은 코드 배열 외에 코드 생략 정보와 안내 문장 1개도 다르다.
+- D2 의 C/D 호출 사이에 약 3시간 36분 간격이 있다(D2-D 05:11Z, D2-C 08:47Z).
+- D2 의 두 실패는 같은 결함에서 나왔으므로 실패 기준 점수에서 비중이 크다(결함 평균 기준 점수를 함께 보고한다).
+- 평가는 AI 보조 채점안이며 독립적인 사람 평가가 아니다.
+- D 의 수정안은 실제로 적용·재테스트하지 않았다(Phase 7).
+- 근거 검증 통과는 인용이 실제 데이터에 있다는 뜻일 뿐, 원인 분석이 정확하다는 보장이 아니다.
